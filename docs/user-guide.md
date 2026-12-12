@@ -68,6 +68,23 @@ a sender outside `allow_senders` under `<state_dir>/held/`, and records each id 
 (<reason>)` in its output and in `<state_dir>/status.json`, and still reads the tips it fetched
 last.
 
+The watcher does not read past a damaged ledger. A torn last line, the fragment of a crashed write, is
+skipped and cut before the next record is appended; any other unreadable line stops the watcher
+with exit 1 and names the line, because a partial ledger would deliver everything again. Repair
+or move the file, then restart the watcher.
+
+A machine command (`RE: session: ...` to `*@<host>`) with no `FROM:` is recorded as
+`session-refused` and never runs, whatever `allow_senders` admits.
+
+A tool that embeds the watcher can pin the loop's choices in config: extra refs to read
+(`fetch_also`), reading this machine's mail first (`read_local_first`), ledger compaction
+(`ledger_compact_above`, `ledger_compact_keep`; past `retention_days` a file is then skipped,
+since its records may be gone), the pending clock (`pending_clock`), a strict delivery list and
+its fallback (`delivery_strict`, `delivery_default`), delivering an over-cap body
+(`oversize = "deliver"`), and leaving the held and status records to the caller (`write_held`,
+`write_status`; the poll report's `held` list and `Watcher.status()` carry them).
+`templates/ai-git-inbox.toml` lists each key with its default.
+
 The plugin's hook prints a session's notices (`ai-git-inbox notices`). Then:
 
 ```sh

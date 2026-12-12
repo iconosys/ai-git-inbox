@@ -27,10 +27,48 @@ def git(repo: Path, *args: str) -> str:
     ).stdout.strip()
 
 
+#: Variables that point git at a repository, set for a command run by a hook or `rebase --exec`;
+#: inherited, they turn every fixture clone into the enclosing checkout and its real remote.
+GIT_LOCAL_ENV = subprocess.run(
+    ["git", "rev-parse", "--local-env-vars"], capture_output=True, text=True, check=True
+).stdout.split()
+
+
+BLOCKED_REMOTE = "/nonexistent/ai-git-inbox-tests-reach-no-real-remote"
+
+
+def _checkout_origin() -> str:
+    """The URL of this checkout's own `origin`, or "" outside a checkout."""
+    env = {k: v for k, v in os.environ.items() if k not in GIT_LOCAL_ENV}
+    found = subprocess.run(
+        ["git", "-C", str(Path(__file__).resolve().parent), "remote", "get-url", "origin"],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    return found.stdout.strip() if found.returncode == 0 else ""
+
+
+CHECKOUT_ORIGIN = _checkout_origin()
+#: Rewritten to BLOCKED_REMOTE for fetch and push, so a test git call that resolves one fails.
+REAL_REMOTES = tuple(url for url in (CHECKOUT_ORIGIN, "https://github.com/") if url)
+
+
 @pytest.fixture(autouse=True)
 def _isolated_git(monkeypatch):
+    for key in GIT_LOCAL_ENV:
+        monkeypatch.delenv(key, raising=False)
     for key, value in GIT_ENV.items():
         monkeypatch.setenv(key, value)
+    pairs = [
+        (f"url.{BLOCKED_REMOTE}.{kind}", url)
+        for url in REAL_REMOTES
+        for kind in ("insteadOf", "pushInsteadOf")
+    ]
+    monkeypatch.setenv("GIT_CONFIG_COUNT", str(len(pairs)))
+    for index, (key, value) in enumerate(pairs):
+        monkeypatch.setenv(f"GIT_CONFIG_KEY_{index}", key)
+        monkeypatch.setenv(f"GIT_CONFIG_VALUE_{index}", value)
 
 
 @pytest.fixture

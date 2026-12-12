@@ -82,6 +82,7 @@ class GitStore:
             trailers=cfg.commit_trailers,
             push_attempts=cfg.send_push_attempts,
             lock_timeout_s=float(cfg.send_lock_timeout_s),
+            lock_name=cfg.send_lock_name,
             git_timeout_s=float(cfg.send_git_timeout_s),
             runner=self.runner,
         )
@@ -117,7 +118,11 @@ class GitStore:
             message_ref=str(detail.get("message_ref", "")),
             evidence=detail.get("evidence") or {},
         )
-        writer = rc.ReceiptWriter(sender=self.sender, state_dir=self.config.state_path)
+        writer = rc.ReceiptWriter(
+            sender=self.sender,
+            state_dir=self.config.state_path,
+            subject_prefix=self.config.receipts_subject_prefix,
+        )
         outcome = writer.commit([record], now=self.now())
         path = rc.receipt_path(message_id, recipient, event, self.config.layout)
         return ReceiptOutcome(
@@ -126,8 +131,25 @@ class GitStore:
 
     # Reads
 
+    @property
+    def also_fetched(self) -> list[tuple[str, str]]:
+        """`fetch_also` as `(remote ref, local ref)` pairs; a malformed entry is ignored."""
+        pairs = []
+        for pair in self.config.fetch_also:
+            remote_ref, sep, local_ref = pair.lstrip("+").partition(":")
+            if sep and remote_ref and local_ref:
+                pairs.append((remote_ref, local_ref))
+        return pairs
+
+    @property
+    def also_read(self) -> dict[str, str]:
+        """Each `fetch_also` local ref, named by its remote ref's last segment (`main`)."""
+        return {local: remote.rsplit("/", 1)[-1] for remote, local in self.also_fetched}
+
     def fetch(self) -> str:
-        """Fetch every inbox ref into the read namespace; "" on success, else the reason."""
+        """Fetch every inbox ref into the read namespace, plus `fetch_also`, in one call.
+
+        "" on success, else the reason."""
         cfg = self.config
         result = self._git(
             [
@@ -136,6 +158,7 @@ class GitStore:
                 "--prune",
                 cfg.remote,
                 f"+{cfg.inbox_ref_prefix}*:{cfg.read_namespace}*",
+                *(f"+{remote}:{local}" for remote, local in self.also_fetched),
             ]
         )
         self.fetch_reason = "" if result.rc == 0 else refusal_reason(result)
@@ -147,12 +170,19 @@ class GitStore:
             self.fetch()
 
     def read_refs(self) -> list[tuple[str, str]]:
-        """`(ref, machine)` for every fetched inbox ref."""
-        listed = self._git(["for-each-ref", "--format=%(refname)", self.config.read_namespace])
+        """`(ref, machine)` for every fetched inbox ref; a `fetch_also` ref carries its name."""
+        also = self.also_read
+        listed = self._git(
+            ["for-each-ref", "--format=%(refname)", self.config.read_namespace, *also]
+        )
         if listed.rc != 0:
             return []
         prefix = self.config.read_namespace
-        return [(ref, ref[len(prefix) :]) for ref in listed.out.splitlines() if ref]
+        return [
+            (ref, also[ref] if ref in also else ref[len(prefix) :])
+            for ref in listed.out.splitlines()
+            if ref
+        ]
 
     def _tree(self, ref: str) -> list[tuple[str, str]]:
         listed = self._git(["ls-tree", "-r", "-z", "--full-tree", ref])
@@ -168,15 +198,27 @@ class GitStore:
                 entries.append((path, oid))
         return entries
 
-    def files(self) -> Iterator[InboxFile]:
-        """Every message file on every fetched inbox ref, oldest stamp first."""
+    def files(self, local: set[str] | None = None) -> Iterator[InboxFile]:
+        """Every message file on every fetched inbox ref, oldest stamp first.
+
+        With `local`, files directly under one of those inbox subdirectories come first, each
+        group oldest first, so this machine's own mail is read before a backlog for others.
+        """
         found = []
         for ref, machine in self.read_refs():
             for path, blob in self._tree(ref):
                 if is_message_path(path, self.config.layout):
                     found.append(InboxFile(ref=ref, machine=machine, path=path, blob=blob))
         epoch = dt.datetime.min.replace(tzinfo=dt.UTC)
-        found.sort(key=lambda f: (file_stamp(f.path) or epoch, f.path, f.machine))
+        depth = len(self.config.layout.inbox_parts)
+
+        def order(f: InboxFile) -> tuple:
+            parts = f.path.split("/")
+            directory = parts[depth] if len(parts) > depth + 1 else ""
+            first = 0 if local is None or directory in local else 1
+            return (first, file_stamp(f.path) or epoch, f.path, f.machine)
+
+        found.sort(key=order)
         yield from found
 
     def ref_files(self, ref: str) -> list[InboxFile] | None:
@@ -194,6 +236,8 @@ class GitStore:
         return shown.out + "\n" if shown.rc == 0 else None
 
     def source_of(self, machine: str) -> str:
+        if machine in self.also_read.values():
+            return machine
         return f"{self.config.inbox_ref_prefix.removeprefix('refs/heads/')}{machine}"
 
     def _envelope(self, file: InboxFile, *, max_bytes: int | None) -> StoredMessage | None:

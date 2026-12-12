@@ -42,7 +42,7 @@ from ai_git_inbox.envelope import (
 )
 from ai_git_inbox.ports import STATE_SENT, STATE_UNSENT, Ports, StoreReadError
 from ai_git_inbox.store import GitStore, InboxFile
-from ai_git_inbox.watch import Watcher
+from ai_git_inbox.watch import LedgerUnreadable, Watcher
 
 EXIT_OK = 0
 EXIT_FAILED = 1
@@ -954,6 +954,9 @@ def main(argv: Sequence[str] | None = None, env: Mapping[str, str] | None = None
         return HANDLERS[args.verb](app, args)
     except StoreReadError as exc:
         print(f"{args.dialect}: store read failed: {exc}", file=sys.stderr)
+        return EXIT_FAILED
+    except LedgerUnreadable as exc:
+        print(f"{args.dialect}: {exc}; the watcher stopped", file=sys.stderr)
         return EXIT_FAILED
 
 

@@ -145,9 +145,9 @@ def recipient_directory(path: str, layout: Layout = DEFAULT_LAYOUT) -> str | Non
 
 def is_message_path(path: str, layout: Layout = DEFAULT_LAYOUT) -> bool:
     """A `.md` under the inbox directory that is neither a README, heartbeat state nor a receipt."""
-    parts = Path(path).parts
+    parts = path.split("/")
     head = layout.inbox_parts
-    if tuple(parts[: len(head)]) != head or len(parts) <= len(head):
+    if len(parts) <= len(head) or tuple(parts[: len(head)]) != head:
         return False
     if parts[-1] in NON_MESSAGE_NAMES or not parts[-1].endswith(".md"):
         return False
@@ -457,11 +457,17 @@ def build_message(
     actions: tuple[Action, ...] = (),
     actions_note: str = "",
     layout: Layout = DEFAULT_LAYOUT,
+    launch_event: object | None = None,
+    forwarded_for: str = "",
+    firstmate_lease: str = "",
 ) -> Message:
     """Validate and format one message. Every refusal here precedes any write.
 
-    The formatted text is re-read through :func:`parse_envelope`, so what is stored is exactly
-    what every reader will parse.
+    A `launch_event` wraps the body into the JSON carrier `{"message": ..., "launch_event": ...}`
+    before the size and secret checks, so both run on the bytes that are stored.
+    `forwarded_for` and `firstmate_lease` are written as the `FORWARDED-FOR:` and
+    `FIRSTMATE-LEASE:` headers. The formatted text is re-read through :func:`parse_envelope`, so
+    what is stored is exactly what every reader will parse.
     """
     if not to:
         raise SendRefused("no-recipients", "--to is empty")
@@ -469,6 +475,8 @@ def build_message(
         raise SendRefused("sender-unresolved", f"sender {sender} is not one session on one machine")
     if "\n" in re or "\r" in re:
         raise SendRefused("malformed-subject", "RE must be one line")
+    if launch_event is not None:
+        body = json.dumps({"message": body, "launch_event": launch_event}, separators=(",", ":"))
     size = len(body.encode("utf-8"))
     if size > max_bytes:
         raise SendRefused("oversize", f"body is {size} bytes, max_bytes is {max_bytes}")
@@ -493,6 +501,8 @@ def build_message(
         body=body if body.endswith("\n") else body + "\n",
         actions=actions,
         actions_note=actions_note,
+        forwarded_for=forwarded_for,
+        firstmate_lease=firstmate_lease,
     )
     path = message_path(sender, to, moment, layout)
     text = format_envelope(envelope)
@@ -503,6 +513,8 @@ def build_message(
         or reparsed.id != envelope.id
         or reparsed.actions != actions
         or reparsed.actions_note != actions_note
+        or reparsed.forwarded_for != forwarded_for
+        or reparsed.firstmate_lease != firstmate_lease
     ):
         raise SendRefused(
             "self-check-failed", "the formatted envelope does not parse back to itself"
