@@ -1,0 +1,96 @@
+name: release
+
+# A pushed tag vX.Y.Z publishes that version to PyPI through Trusted Publishing and becomes a
+# GitHub Release, once the tag matches the package version and the tagged commit passes ci.
+# PyPI needs a trusted publisher registered for this repository, this workflow file and the
+# `pypi` environment before the first tag.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Check the tag against the package and plugin versions
+        run: |
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          test "$GITHUB_REF_NAME" = "v${version}"
+          python3 - "$version" <<'PY'
+          import json, sys
+          version = sys.argv[1]
+          plugin = json.load(open("plugin/.claude-plugin/plugin.json"))["version"]
+          listed = json.load(open(".claude-plugin/marketplace.json"))["plugins"][0]["version"]
+          assert plugin == listed == version, (plugin, listed, version)
+          PY
+
+  gate:
+    needs: check
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: [check, gate]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+      - name: Build
+        run: uv build
+      - name: Check the built files carry the tag's version and install
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          test -f "dist/ai_git_inbox-${version}-py3-none-any.whl"
+          test -f "dist/ai_git_inbox-${version}.tar.gz"
+          uv tool install "dist/ai_git_inbox-${version}-py3-none-any.whl"
+          ai-git-inbox --help
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/ai-git-inbox
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+
+  github-release:
+    needs: [build, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - name: Create the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh release create "$GITHUB_REF_NAME" dist/*
+          --repo "$GITHUB_REPOSITORY"
+          --title "$GITHUB_REF_NAME"
+          --generate-notes
+          --verify-tag
