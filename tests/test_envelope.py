@@ -137,6 +137,59 @@ def test_given_a_deny_literal_when_built_then_it_is_refused_as_the_deny_class():
     assert "Lantern" not in str(raised.value)
 
 
+def test_given_a_launch_event_when_built_then_the_body_is_its_json_carrier_and_parses_back():
+    event = {"kind": "relaunch", "session": "example-alpha"}
+    message = env.build_message(
+        sender=ALPHA, to=(BETA,), re="hi", body="start", launch_event=event, now=NOW
+    )
+    assert message.text.split("\n\n", 1)[1] == (
+        '{"message":"start","launch_event":{"kind":"relaunch","session":"example-alpha"}}\n'
+    )
+    assert message.envelope.launch_event == event
+
+
+def test_given_a_launch_event_that_fits_only_unwrapped_when_built_then_it_is_refused_as_oversize():
+    env.build_message(sender=ALPHA, to=(BETA,), re="hi", body="x" * 9, max_bytes=10)
+    with pytest.raises(env.SendRefused) as raised:
+        env.build_message(
+            sender=ALPHA, to=(BETA,), re="hi", body="x" * 9, launch_event={}, max_bytes=10
+        )
+    assert raised.value.reason == "oversize"
+
+
+def test_given_a_secret_shape_inside_the_launch_event_when_built_then_it_is_refused():
+    with pytest.raises(env.SendRefused) as raised:
+        env.build_message(
+            sender=ALPHA, to=(BETA,), re="hi", body="b", launch_event={"t": "ghp_" + "a" * 30}
+        )
+    assert raised.value.reason == "secret-shape"
+
+
+def test_given_forwarded_for_and_a_lease_stamp_when_built_then_both_headers_parse_back():
+    message = env.build_message(
+        sender=ALPHA,
+        to=(BETA,),
+        re="hi",
+        body="b",
+        now=NOW,
+        forwarded_for="example-router@example-host-a",
+        firstmate_lease="epoch-7",
+    )
+    header = message.text.split("\n\n", 1)[0].splitlines()
+    assert header[-2:] == [
+        "FORWARDED-FOR: example-router@example-host-a",
+        "FIRSTMATE-LEASE: epoch-7",
+    ]
+    assert message.envelope.forwarded_for == "example-router@example-host-a"
+    assert message.envelope.firstmate_lease == "epoch-7"
+
+
+def test_given_none_of_the_three_keywords_when_built_then_the_text_has_neither_header():
+    message = env.build_message(sender=ALPHA, to=(BETA,), re="hi", body="b", now=NOW)
+    assert "FORWARDED-FOR" not in message.text and "FIRSTMATE-LEASE" not in message.text
+    assert message.text.endswith("\n\nb\n") and message.envelope.launch_event is None
+
+
 def test_given_no_id_when_built_then_the_id_follows_the_stamp_pattern_and_the_path_its_recipient():
     message = env.build_message(sender=ALPHA, to=(BETA,), re="hi", body="b", now=NOW)
     assert re.fullmatch(
