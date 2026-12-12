@@ -195,6 +195,12 @@ def data_shape(path: str, text: str) -> str:
     return ""
 
 
+def _placeholders(text: str) -> bool:
+    """Every header value of a message-shaped template is a `{placeholder}`."""
+    header = text.split("\n\n", 1)[0].splitlines()
+    return all(line.partition(": ")[2].startswith("{") for line in header)
+
+
 def _is_ledger_line(line: str) -> bool:
     try:
         record = json.loads(line)
@@ -310,7 +316,10 @@ def check_tree(
             continue
         shape = data_shape(path, text)
         fixture_ok = kinds.get(path) == "synthetic-fixture" and shape in ("message", "receipt")
-        if shape and not fixture_ok:
+        template_ok = (
+            kinds.get(path) == "empty-template" and shape == "message" and _placeholders(text)
+        )
+        if shape and not (fixture_ok or template_ok):
             violations.append(Violation(path, f"operational data: {shape}"))
         violations += identifier_violations(path, text)
     return violations

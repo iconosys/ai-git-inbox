@@ -199,3 +199,16 @@ def test_given_a_private_identifier_when_scanned_then_it_fails_naming_file_and_l
 def test_given_example_emails_and_paths_when_scanned_then_nothing_is_flagged():
     text = "jane@example.com, ops@example.org, a@b.test, /home/example/repo\n"
     assert gate.identifier_violations("doc.md", text) == []
+
+
+TEMPLATES = '[[entry]]\npath = "templates/**"\nclass = "empty-template"\n'
+
+
+def test_given_a_placeholder_message_template_when_the_gate_runs_then_it_passes():
+    text = "FROM: {session}@{host}\nTO: {to}\nID: {id}\n\n{body}\n"
+    assert _check({"templates/message.md": text}, TEMPLATES) == []
+
+
+def test_given_a_filled_in_message_template_when_the_gate_runs_then_it_fails_as_data():
+    rules = _rules(_check({"templates/message.md": MESSAGE}, TEMPLATES))
+    assert rules == ["templates/message.md: operational data: message"]

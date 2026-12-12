@@ -36,3 +36,15 @@ class = "build-release-metadata"
 [[entry]]
 path = "README.md"
 class = "documentation"
+
+[[entry]]
+path = "plugin/**"
+class = "package-source"
+
+[[entry]]
+path = ".claude-plugin/marketplace.json"
+class = "build-release-metadata"
+
+[[entry]]
+path = "templates/**"
+class = "empty-template"

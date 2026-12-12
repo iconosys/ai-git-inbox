@@ -1,0 +1,24 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v ai-git-inbox >/dev/null 2>&1 && ai-git-inbox notices || true"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v ai-git-inbox >/dev/null 2>&1 && ai-git-inbox notices || true"
+          }
+        ]
+      }
+    ]
+  }
+}
