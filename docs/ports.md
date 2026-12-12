@@ -39,13 +39,18 @@ remote, a message broker, a host-local spool) without touching the envelope or t
 ```python
 class MessageStore(Protocol):
     name: str
+
     def put(self, message: Message) -> PutOutcome: ...
-    def list(self, recipient: Address, cursor: str | None = None) -> tuple[list[StoredMessage], str | None]: ...
-    def get(self, message_id: str) -> StoredMessage: ...          # raises NotFound
-    def put_receipt(self, message_id: str, recipient: str, event: str, detail: Mapping) -> ReceiptOutcome: ...
+    def list(
+        self, recipient: Address, cursor: str | None = None
+    ) -> tuple[list[StoredMessage], str | None]: ...
+    def get(self, message_id: str) -> StoredMessage: ...  # raises NotFound
+    def put_receipt(
+        self, message_id: str, recipient: str, event: str, detail: Mapping
+    ) -> ReceiptOutcome: ...
     def receipts(self, message_id: str) -> list[Found]: ...
     def domain(self) -> str: ...
-    def capabilities(self) -> Capabilities: ...                   # max_body_bytes, receipts, holds, push
+    def capabilities(self) -> Capabilities: ...  # max_body_bytes, receipts, holds, push
 ```
 
 `put` takes a built `Message` (its envelope, path and exact text) and returns a `PutOutcome`
@@ -84,6 +89,7 @@ Every store adapter runs the same suite by subclassing it:
 
 ```python
 from ai_git_inbox.testing.conformance import StoreConformance, StorePair
+
 
 class TestMyStore(StoreConformance):
     def make_pair(self, tmp_path):

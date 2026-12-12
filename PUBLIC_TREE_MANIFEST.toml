@@ -56,3 +56,7 @@ class = "build-release-metadata"
 [[entry]]
 path = "docs/*.md"
 class = "documentation"
+
+[[entry]]
+path = "docs/evidence/**"
+class = "documentation"
