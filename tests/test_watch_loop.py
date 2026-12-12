@@ -391,38 +391,36 @@ def test_given_a_tree_path_when_classified_then_only_inbox_message_files_are_mes
 def test_given_another_holder_of_the_ledger_lock_when_appending_then_it_waits_for_the_release(
     tmp_path,
 ):
-    import fcntl
-    import os
     import threading
     import time
 
+    from ai_git_inbox.journal import Spool
+
     path = tmp_path / DELIVERED
-    lock = os.open(f"{path}.lock", os.O_RDWR | os.O_CREAT, 0o600)
-    fcntl.flock(lock, fcntl.LOCK_EX)
-    released = []
+    held, released = threading.Event(), []
 
-    def release():
-        time.sleep(0.3)
-        released.append(time.monotonic())
-        os.close(lock)
+    def hold():
+        with Spool(path).locked():
+            held.set()
+            time.sleep(0.3)
+            released.append(time.monotonic())
 
-    threading.Thread(target=release).start()
+    holder = threading.Thread(target=hold)
+    holder.start()
+    held.wait()
     Ledger(path).append([{"id": "m-1", "outcome": "written"}])
+    holder.join()
     assert released and time.monotonic() >= released[0]
     assert Ledger(path).read().done_ids == {"m-1"}
 
 
 def test_given_the_ledger_lock_held_past_the_wait_when_locking_then_it_refuses(tmp_path):
-    import fcntl
-    import os
-
-    from ai_git_inbox.journal import LockBusy
+    from ai_git_inbox.journal import LockBusy, Spool
 
     path = tmp_path / DELIVERED
-    lock = os.open(f"{path}.lock", os.O_RDWR | os.O_CREAT, 0o600)
-    fcntl.flock(lock, fcntl.LOCK_EX)
-    try:
-        with pytest.raises(LockBusy, match="is held"), Ledger(path).locked(wait_s=0.1):
-            pass
-    finally:
-        os.close(lock)
+    with (
+        Spool(path).locked(holder="other-watcher"),
+        pytest.raises(LockBusy, match="held by pid=.* caller=other-watcher after 0.1s"),
+        Ledger(path).locked(wait_s=0.1),
+    ):
+        pass
