@@ -145,9 +145,9 @@ def recipient_directory(path: str, layout: Layout = DEFAULT_LAYOUT) -> str | Non
 
 def is_message_path(path: str, layout: Layout = DEFAULT_LAYOUT) -> bool:
     """A `.md` under the inbox directory that is neither a README, heartbeat state nor a receipt."""
-    parts = Path(path).parts
+    parts = path.split("/")
     head = layout.inbox_parts
-    if tuple(parts[: len(head)]) != head or len(parts) <= len(head):
+    if len(parts) <= len(head) or tuple(parts[: len(head)]) != head:
         return False
     if parts[-1] in NON_MESSAGE_NAMES or not parts[-1].endswith(".md"):
         return False
