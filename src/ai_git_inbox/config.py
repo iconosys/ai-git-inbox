@@ -75,6 +75,15 @@ class Config:
     receipts_subject_prefix: str = ""
     commit_trailers: tuple[str, ...] = ()
     domain: str = "unclassified"
+    #: The CLI's output: `ai-git-inbox`, or `git-inbox` for the records, lines and program name of
+    #: the CLI this package was extracted from (see docs/user-guide.md § Output dialects).
+    cli_dialect: str = "ai-git-inbox"
+    #: A wildcard send needs `--broadcast-reason`, one of these; empty means no reason is asked.
+    broadcast_reasons: tuple[str, ...] = ()
+    broadcast_exempt_re_prefixes: tuple[str, ...] = ()
+    broadcast_exempt_senders: tuple[str, ...] = ()
+    broadcast_window_s: int = 86400
+    broadcast_max_per_window: int = 4
     #: Watcher-loop choices a consumer can pin; each default is the standalone watcher's.
     #: `<remote ref>:<local ref>` pairs fetched beside the inbox refs and read as message tips.
     fetch_also: tuple[str, ...] = ()

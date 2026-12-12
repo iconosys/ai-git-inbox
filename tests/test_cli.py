@@ -22,6 +22,7 @@ ADAPTERS = (
 def _reset_adapters():
     example_adapters.BEHAVIOUR.clear()
     example_adapters.TAKEN.clear()
+    example_adapters.CALLS.clear()
 
 
 def _env(tmp_path: Path, host: str, session: str | None, **extra: str) -> dict[str, str]:
@@ -340,3 +341,452 @@ def test_given_a_queued_send_when_watch_runs_with_the_remote_back_then_it_report
     assert code == 0 and f"resent {record['id']}" in out
     files = git(remote, "ls-tree", "-r", "--name-only", f"refs/heads/ai-git-inbox/{HOST_A}")
     assert record["path"] in files
+
+
+GIT_INBOX = {"AI_GIT_INBOX_CLI_DIALECT": "git-inbox"}
+TASK_1, TASK_2 = "example-task-1@example-repo", "example-task-2@example-repo"
+
+
+def _receipt(remote: Path, host: str, message_id: str, event: str) -> dict:
+    files = git(remote, "ls-tree", "-r", "--name-only", f"refs/heads/ai-git-inbox/{host}")
+    path = next(f for f in files.splitlines() if f.endswith(f"{message_id}/{BETA}.{event}.json"))
+    return json.loads(git(remote, "show", f"refs/heads/ai-git-inbox/{host}:{path}"))
+
+
+def _read_by_beta(capsys, clone_a, clone_b, tmp_path, *actions: str) -> tuple[str, dict]:
+    extra = [arg for action in actions for arg in ("--action", action)]
+    message_id = _sent_message(capsys, clone_a, tmp_path, *extra)
+    (clone_b / "ai-git-inbox.toml").write_text(ADAPTERS)
+    env_b = _env(tmp_path, HOST_B, "example-beta")
+    assert run(capsys, clone_b, env_b, "read", message_id)[0] == 0
+    return message_id, env_b
+
+
+def test_given_the_git_inbox_dialect_when_a_send_is_refused_then_record_and_prefix_follow_it(
+    capsys, clone_a, tmp_path
+):
+    env = _env(tmp_path, HOST_A, "example-alpha", **GIT_INBOX)
+    argv = ("send", "--to", "bad@@x", "--re", "s", "--body", "b")
+    code, out, _ = run(capsys, clone_a, env, *argv, "--json")
+    assert code == 5 and out.startswith("{\n  ")
+    assert json.loads(out) == {
+        "sent": False,
+        "refused": "bad-address",
+        "detail": "not a slug@machine address: 'bad@@x'",
+    }
+    code, _, err = run(capsys, clone_a, env, *argv)
+    assert code == 5 and err.startswith("git-inbox: refused (bad-address): ")
+
+
+@pytest.mark.parametrize("verb", ["take", "confirm"])
+def test_given_the_git_inbox_dialect_when_a_verb_finds_no_message_then_it_exits_7_at_message(
+    capsys, clone_a, tmp_path, verb
+):
+    env = _env(tmp_path, HOST_A, "example-alpha", **GIT_INBOX)
+    code, out, _ = run(capsys, clone_a, env, verb, "no-such-id", "--json")
+    record = json.loads(out)
+    assert code == 7 and (record["ok"], record["refused"]) == (False, "message")
+    code, _, err = run(capsys, clone_a, env, verb, "no-such-id")
+    assert code == 7 and err.startswith(f"git-inbox: {verb} refused at message: no-such-id ")
+
+
+@pytest.mark.parametrize("content", [None, b"\xff\xfe not utf-8"])
+def test_given_an_unreadable_body_file_when_sending_then_it_exits_5_before_any_write(
+    capsys, clone_a, remote, tmp_path, content
+):
+    body = tmp_path / "body.md"
+    if content is not None:
+        body.write_bytes(content)
+    code, out, _ = run(
+        capsys,
+        clone_a,
+        _env(tmp_path, HOST_A, "example-alpha"),
+        "send",
+        "--to",
+        BETA,
+        "--re",
+        "hi",
+        "--body-file",
+        str(body),
+        "--json",
+    )
+    record = _json(out)
+    assert (code, record["reason"]) == (5, "body-file-unreadable")
+    assert record["detail"].startswith(f"{body}: ")
+    assert _refs(remote) == ""
+
+
+def _broadcast_env(tmp_path: Path, **extra: str) -> dict[str, str]:
+    return _env(
+        tmp_path,
+        HOST_A,
+        "example-alpha",
+        AI_GIT_INBOX_BROADCAST_REASONS="gate,incident",
+        AI_GIT_INBOX_BROADCAST_MAX_PER_WINDOW="1",
+        **extra,
+    )
+
+
+@pytest.mark.parametrize(
+    ("extra", "reason"),
+    [((), "broadcast-needs-reason"), (("--broadcast-reason", "whim"), "broadcast-reason-unknown")],
+)
+def test_given_broadcast_reasons_when_a_wildcard_lacks_a_listed_reason_then_it_exits_5(
+    capsys, clone_a, remote, tmp_path, extra, reason
+):
+    code, record = _send(capsys, clone_a, _broadcast_env(tmp_path), *extra, to=f"*@{HOST_B}")
+    assert (code, record["reason"]) == (5, reason)
+    assert _refs(remote) == ""
+
+
+def test_given_a_spent_broadcast_budget_when_the_sender_sends_another_wildcard_then_it_exits_5(
+    capsys, clone_a, tmp_path
+):
+    env = _broadcast_env(tmp_path)
+    code, record = _send(capsys, clone_a, env, "--broadcast-reason", "gate", to=f"*@{HOST_B}")
+    assert (code, record["state"]) == (0, "sent")
+    ledger = tmp_path / f"state-{HOST_A}" / "broadcast-sends.jsonl"
+    row = json.loads(ledger.read_text())
+    assert (row["from"], row["id"], row["reason"]) == (
+        f"example-alpha@{HOST_A}",
+        record["id"],
+        "gate",
+    )
+    code, record = _send(capsys, clone_a, env, "--broadcast-reason", "gate", to=f"*@{HOST_B}")
+    assert (code, record["reason"]) == (5, "broadcast-budget")
+    assert "the limit is 1" in record["detail"]
+
+
+@pytest.mark.parametrize(
+    ("extra", "re_text"),
+    [({"AI_GIT_INBOX_BROADCAST_EXEMPT_SENDERS": "example-alpha"}, "hi"), ({}, "session: x")],
+)
+def test_given_an_exempt_sender_or_subject_when_sending_a_wildcard_then_no_reason_is_asked(
+    capsys, clone_a, tmp_path, extra, re_text
+):
+    env = _broadcast_env(tmp_path, AI_GIT_INBOX_BROADCAST_EXEMPT_RE_PREFIXES="session:", **extra)
+    code, out, _ = run(
+        capsys,
+        clone_a,
+        env,
+        "send",
+        "--to",
+        f"*@{HOST_B}",
+        "--re",
+        re_text,
+        "--body",
+        "b",
+        "--dry-run",
+        "--json",
+    )
+    assert (code, _json(out)["state"]) == (0, "dry-run")
+
+
+def test_given_no_broadcast_reasons_when_a_wildcard_send_has_no_reason_then_it_sends(
+    capsys, clone_a, tmp_path
+):
+    code, record = _send(capsys, clone_a, _env(tmp_path, HOST_A, "example-alpha"), to=f"*@{HOST_B}")
+    assert (code, record["state"]) == (0, "sent")
+
+
+def test_given_the_git_inbox_dialect_when_parse_has_no_input_then_it_exits_2(
+    capsys, clone_a, tmp_path
+):
+    code, _, err = run(capsys, clone_a, GIT_INBOX, "parse")
+    assert (code, err) == (2, "git-inbox parse: name files or --source\n")
+    assert run(capsys, clone_a, {}, "parse")[0] == 0
+
+
+MESSAGE = (
+    "FROM: a@example-host-a\nTO: b@example-host-b\nSENT: 2026-12-12T1600Z\nRE: hi\nID: x1\n\nbody\n"
+)
+
+
+def test_given_the_git_inbox_dialect_when_a_file_is_parsed_then_one_list_with_its_checkout_path(
+    capsys, clone_a
+):
+    (clone_a / "sub").mkdir()
+    file = clone_a / "sub" / "msg.md"
+    file.write_text(MESSAGE)
+    code, out, _ = run(capsys, clone_a, GIT_INBOX, "parse", str(file), "--json")
+    assert code == 0 and out.startswith("[\n  {\n")
+    assert json.loads(out) == [
+        {
+            "addressing": "header",
+            "from": "a@example-host-a",
+            "id": "x1",
+            "path": "sub/msg.md",
+            "re": "hi",
+            "sent": "2026-12-12T1600Z",
+            "source": "file",
+            "to": ["b@example-host-b"],
+        }
+    ]
+    code, out, _ = run(capsys, clone_a, GIT_INBOX, "parse", str(file))
+    assert (code, out) == (0, "x1  a@example-host-a -> b@example-host-b  RE: hi\n")
+
+
+def test_given_the_git_inbox_dialect_when_a_file_is_refused_then_its_record_names_the_reason_exit_1(
+    capsys, clone_a
+):
+    file = clone_a / "bad.md"
+    file.write_text("not a message\n")
+    code, out, _ = run(capsys, clone_a, GIT_INBOX, "parse", str(file), "--json")
+    [record] = json.loads(out)
+    assert code == 1 and (record["source"], record["path"]) == ("file", "bad.md")
+    assert record["refused"].startswith(("malformed", "unaddressed"))
+
+
+def _commit_to_main(clone: Path, path: str, text: str) -> None:
+    (clone / path).parent.mkdir(parents=True, exist_ok=True)
+    (clone / path).write_text(text)
+    git(clone, "add", path)
+    git(clone, "commit", "-q", "-m", "message on main")
+    git(clone, "push", "-q", "origin", "main")
+
+
+def test_given_messages_on_main_when_parsed_from_main_then_to_slug_and_since_hours_filter(
+    capsys, clone_a, clone_b
+):
+    _commit_to_main(clone_a, ".ai-git-inbox/b/2020-01-01T000000Z-from-a.md", MESSAGE)
+    _commit_to_main(
+        clone_a, ".ai-git-inbox/c/2099-01-01T000000Z-from-a.md", MESSAGE.replace("x1", "x2")
+    )
+    git(clone_b, "fetch", "-q", "origin")
+
+    def ids(*extra: str) -> list[str]:
+        code, out, _ = run(
+            capsys, clone_b, GIT_INBOX, "parse", "--source", "main", *extra, "--json"
+        )
+        assert code == 0
+        return sorted(record["id"] for record in json.loads(out))
+
+    assert ids() == ["x1", "x2"]
+    assert ids("--to-slug", "b") == ["x1"]
+    assert ids("--since-hours", "1") == ["x2"]
+    code, out, _ = run(capsys, clone_b, GIT_INBOX, "parse", "--source", "main", "--json")
+    assert {r["source"] for r in json.loads(out)} == {"origin/main"}
+
+
+def test_given_no_fetched_main_when_parsed_from_source_main_then_it_exits_1_naming_the_fetch(
+    capsys, clone_a
+):
+    git(clone_a, "update-ref", "-d", "refs/remotes/origin/main")
+    code, _, err = run(capsys, clone_a, {}, "parse", "--source", "main")
+    assert code == 1 and "no fetched main ref" in err and "git fetch" in err
+
+
+def test_given_sent_messages_when_parsed_from_the_inbox_source_then_to_slug_keeps_one_recipient(
+    capsys, clone_a, clone_b, tmp_path
+):
+    env_a = _env(tmp_path, HOST_A, "example-alpha")
+    _send(capsys, clone_a, env_a)
+    _send(capsys, clone_a, env_a, to=f"example-gamma@{HOST_B}")
+    code, out, _ = run(
+        capsys,
+        clone_b,
+        {},
+        "parse",
+        "--source",
+        "ai-git-inbox",
+        "--to-slug",
+        "example-gamma",
+        "--json",
+    )
+    records = [json.loads(line) for line in out.splitlines()]
+    assert code == 0 and [r["to"] for r in records] == [[f"example-gamma@{HOST_B}"]]
+
+
+def test_given_an_address_list_when_matched_then_the_record_names_machine_to_and_classes(
+    capsys, clone_a
+):
+    argv = ("match", "--to", "b@m,*@m", "--machine", "m", "--live", "b,c")
+    code, out, _ = run(capsys, clone_a, {}, *argv, "--json")
+    record = _json(out)
+    assert code == 0
+    assert (record["machine"], record["to"], record["direct"], record["broadcast"]) == (
+        "m",
+        ["b@m", "*@m"],
+        ["b"],
+        ["c"],
+    )
+    code, out, _ = run(capsys, clone_a, GIT_INBOX, *argv)
+    assert out == "m: direct b; broadcast c; pending -\n"
+
+
+def test_given_no_live_flag_when_matching_this_host_then_its_registered_sessions_are_probed(
+    capsys, clone_a, tmp_path
+):
+    env = _env(tmp_path, HOST_A, "example-alpha")
+    assert run(capsys, clone_a, env, "register", "--name", "example-gamma")[0] == 0
+    code, out, _ = run(capsys, clone_a, env, "match", "--to", f"*@{HOST_A}", "--json")
+    assert code == 0 and _json(out)["classes"] == {"example-gamma": "broadcast"}
+    code, out, _ = run(
+        capsys, clone_a, env, "match", "--to", f"*@{HOST_B}", "--machine", HOST_B, "--json"
+    )
+    record = _json(out)
+    assert (record["broadcast"], record["reason"]) == (None, "live-sessions-unavailable")
+
+
+def test_given_no_machine_when_matching_then_it_exits_5_machine_unresolved(capsys, clone_a):
+    code, out, _ = run(capsys, clone_a, {}, "match", "--to", "a@m", "--json")
+    assert (code, _json(out)["reason"]) == (5, "machine-unresolved")
+
+
+def test_given_the_git_inbox_dialect_when_status_names_an_unknown_id_then_it_exits_0_unfound(
+    capsys, clone_a, tmp_path
+):
+    env = _env(tmp_path, HOST_A, "example-alpha", **GIT_INBOX)
+    assert run(capsys, clone_a, env, "watch", "--once")[0] == 0
+    fetched = json.loads((tmp_path / f"state-{HOST_A}" / "status.json").read_text())
+    assert fetched["last_fetch_at"] == fetched["at"]
+    git(clone_a, "remote", "set-url", "origin", str(tmp_path / "gone.git"))
+    assert run(capsys, clone_a, env, "watch", "--once")[0] == 0
+    code, out, _ = run(capsys, clone_a, env, "status", "no-such-id", "--json")
+    record = json.loads(out)
+    assert code == 0 and out.startswith("{\n  ")
+    assert (record["message_id"], record["found"], record["from"], record["re"]) == (
+        "no-such-id",
+        False,
+        None,
+        None,
+    )
+    assert (record["recipients"], record["foreign"]) == ([], [])
+    assert record["fetch"] != "ok" and record["last_watcher_fetch_at"] == fetched["at"]
+    code, out, _ = run(capsys, clone_a, env, "status", "no-such-id")
+    assert code == 0 and out.startswith("no-such-id: not on any fetched tip\n")
+
+
+def test_given_the_git_inbox_dialect_when_status_names_a_message_then_rows_carry_locations(
+    capsys, clone_a, clone_b, remote, tmp_path
+):
+    message_id, _env_b = _read_by_beta(capsys, clone_a, clone_b, tmp_path)
+    env_a = _env(tmp_path, HOST_A, "example-alpha", **GIT_INBOX)
+    code, out, _ = run(capsys, clone_a, env_a, "status", message_id, "--json")
+    record = json.loads(out)
+    assert code == 0 and (record["found"], record["re"], record["fetch"]) == (True, "hi", "ok")
+    [row] = record["recipients"]
+    assert (row["recipient"], row["state"]) == (BETA, "read")
+    assert row["locations"]["read"].endswith(f"{message_id}/{BETA}.read.json")
+    assert "last_watcher_fetch_at" not in record
+
+
+def test_given_a_session_when_whoami_runs_then_it_prints_its_address_or_refuses_unresolved(
+    capsys, clone_a, tmp_path
+):
+    code, out, _ = run(capsys, clone_a, _env(tmp_path, HOST_A, "example-alpha"), "whoami", "--json")
+    assert (code, _json(out)) == (0, {"slug": "example-alpha", "machine": HOST_A})
+    code, out, _ = run(capsys, clone_a, _env(tmp_path, HOST_A, None), "whoami", "--json")
+    assert (code, _json(out)["reason"]) == (5, "sender-unresolved")
+
+
+def test_given_a_message_when_mark_read_runs_then_it_reads_like_read(
+    capsys, clone_a, clone_b, remote, tmp_path
+):
+    message_id = _sent_message(capsys, clone_a, tmp_path)
+    code, out, _ = run(
+        capsys, clone_b, _env(tmp_path, HOST_B, "example-beta"), "mark-read", message_id
+    )
+    assert code == 0 and "hello" in out
+    assert _receipt(remote, HOST_B, message_id, "read")["event"] == "read"
+
+
+def test_given_two_actions_when_one_is_taken_with_keep_status_then_the_receipt_names_only_it(
+    capsys, clone_a, clone_b, remote, tmp_path
+):
+    message_id, env_b = _read_by_beta(capsys, clone_a, clone_b, tmp_path, TASK_1, TASK_2)
+    example_adapters.CALLS.clear()
+    code, _, _ = run(
+        capsys, clone_b, env_b, "take", message_id, "--action", TASK_2, "--keep-status"
+    )
+    assert code == 0
+    assert example_adapters.CALLS == [("take", TASK_2, True)]
+    evidence = _receipt(remote, HOST_B, message_id, "taken")["evidence"]
+    assert evidence == {"actions": [TASK_2], "keep_status": True}
+
+
+def test_given_an_action_the_message_lacks_when_taken_then_it_exits_7_at_actions_with_no_receipt(
+    capsys, clone_a, clone_b, remote, tmp_path
+):
+    message_id, env_b = _read_by_beta(capsys, clone_a, clone_b, tmp_path, TASK_1)
+    code, _, err = run(capsys, clone_b, env_b, "take", message_id, "--action", TASK_2)
+    assert code == 7 and "take refused at actions" in err
+    files = git(remote, "ls-tree", "-r", "--name-only", f"refs/heads/ai-git-inbox/{HOST_B}")
+    assert ".taken.json" not in files
+
+
+def test_given_a_published_head_when_sending_actions_then_the_provider_checks_with_it(
+    capsys, clone_a, tmp_path
+):
+    head = "0123456789abcdefghijklmnopqrstuv"
+    message_id = _sent_message(
+        capsys, clone_a, tmp_path, "--action", TASK_1, "--published-head", head
+    )
+    assert message_id and example_adapters.CALLS == [("check", head)]
+
+
+def test_given_an_addressee_check_when_sending_to_an_unknown_session_then_it_exits_5(
+    capsys, clone_a, remote, tmp_path
+):
+    (clone_a / "ai-git-inbox.toml").write_text(
+        ADAPTERS + 'addressees = "example_adapters:addressees"\n'
+    )
+    example_adapters.BEHAVIOUR["unknown"] = "example-beta"
+    env = _env(tmp_path, HOST_A, "example-alpha")
+    code, record = _send(capsys, clone_a, env)
+    assert (code, record["reason"]) == (5, "unknown-session")
+    assert BETA in record["detail"] and "--allow-unknown-session" in record["detail"]
+    assert _refs(remote) == ""
+    code, record = _send(capsys, clone_a, env, "--allow-unknown-session")
+    assert (code, record["state"]) == (0, "sent")
+    example_adapters.BEHAVIOUR["unknown"] = ""
+    code, out, err = run(
+        capsys, clone_a, env, "send", "--to", BETA, "--re", "hi", "--body", "b", "--json"
+    )
+    assert code == 0 and "warning (unverified-addressee): roster is a day old" in err
+
+
+def test_given_a_read_message_when_settled_then_a_settled_receipt_names_each_action(
+    capsys, clone_a, clone_b, remote, tmp_path
+):
+    message_id, env_b = _read_by_beta(capsys, clone_a, clone_b, tmp_path, TASK_1, TASK_2)
+    code, out, _ = run(capsys, clone_b, env_b, "settle", message_id, "--action", TASK_1, "--json")
+    assert (code, _json(out)["state"]) == (0, "settled")
+    evidence = _receipt(remote, HOST_B, message_id, "settled")["evidence"]
+    assert evidence == {"actions": [{"action": TASK_1, "settled": "closed", "status": "closed"}]}
+    code, out, _ = run(
+        capsys, clone_a, _env(tmp_path, HOST_A, "example-alpha"), "status", message_id
+    )
+    assert f"{BETA:<40} settled" in out
+
+
+def test_given_an_unsettleable_action_when_settled_then_it_exits_7_naming_it_and_writes_no_receipt(
+    capsys, clone_a, clone_b, remote, tmp_path
+):
+    message_id, env_b = _read_by_beta(capsys, clone_a, clone_b, tmp_path, TASK_1)
+    example_adapters.BEHAVIOUR["settle"] = "store"
+    code, _, err = run(capsys, clone_b, env_b, "settle", message_id)
+    assert code == 7 and f"settle refused at store: {TASK_1} open" in err
+    files = git(remote, "ls-tree", "-r", "--name-only", f"refs/heads/ai-git-inbox/{HOST_B}")
+    assert ".settled.json" not in files
+
+
+@pytest.mark.parametrize(
+    ("read_first", "extra", "step"),
+    [(False, (), "read"), (True, ("--left-unassigned", " "), "args")],
+)
+def test_given_an_unread_message_or_a_blank_reason_when_settled_then_it_exits_7_at_that_step(
+    capsys, clone_a, clone_b, tmp_path, read_first, extra, step
+):
+    message_id = _sent_message(capsys, clone_a, tmp_path, "--action", TASK_1)
+    (clone_b / "ai-git-inbox.toml").write_text(ADAPTERS)
+    env_b = _env(tmp_path, HOST_B, "example-beta")
+    if read_first:
+        run(capsys, clone_b, env_b, "read", message_id)
+    code, _, err = run(capsys, clone_b, env_b, "settle", message_id, *extra)
+    assert code == 7 and f"settle refused at {step}" in err
+
+
+def test_given_the_git_inbox_dialect_when_help_runs_then_the_program_is_git_inbox(capsys, clone_a):
+    assert cli.main(["--repo", str(clone_a), "--help"], env=GIT_INBOX) == 0
+    assert capsys.readouterr().out.startswith("usage: git-inbox ")

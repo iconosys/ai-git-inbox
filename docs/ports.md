@@ -13,7 +13,8 @@ actions = "your_package.adapters:action_provider"
 ```
 
 Each value is `module:factory`; the factory is called with the resolved `Config`. The ports an
-adapter can replace this way are `actions`, `evidence`, `commands`, `hold` and `sessions`.
+adapter can replace this way are `actions`, `evidence`, `commands`, `hold`, `sessions` and
+`addressees`.
 
 | Port | Answers | Package default |
 |---|---|---|
@@ -23,7 +24,8 @@ adapter can replace this way are `actions`, `evidence`, `commands`, `hold` and `
 | `GitRunner` | bounded git calls | subprocess git with a timeout and no prompts |
 | `DeliveryLayer` (ordered) | puts a notice in front of a session | the file-marker layer (`hook`), read by the plugin's hook |
 | `HoldPolicy` | whether a target must be held | `allow_senders` patterns |
-| `ActionProvider` | check, assign and verify a message's actions | none: a send with actions exits 6, a take or confirm exits 7 at `action-provider` |
+| `ActionProvider` | check (with `published_head`), assign (with `keep_status`), settle and verify a message's actions | none: a send with actions exits 6, a take, settle or confirm exits 7 at `action-provider` |
+| `AddresseeCheck` | whether each named addressee is a known session | none: no check; `send --allow-unknown-session` skips one |
 | `TakeEvidence` | extra facts a take must prove | nothing extra |
 | `MachineCommandHandler` | applies a `session:` command addressed to `*@<host>` | none: settled once as `session-unsupported-machine-command` |
 | `PeopleDirectory` | people, aliases, groups, host owners | none yet (typed recipients) |

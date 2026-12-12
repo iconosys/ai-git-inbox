@@ -1,0 +1,386 @@
+
+## dialect: default
+
+### 1. bad address, json
+$ (cd a; AI_GIT_INBOX_SESSION=example-alpha) ai-git-inbox send --to bad@@x --re s --body b --json
+{"detail": "not a slug@machine address: 'bad@@x'", "reason": "bad-address", "state": "refused"}
+[exit 5]
+
+### 1. bad address, text
+$ (cd a; AI_GIT_INBOX_SESSION=example-alpha) ai-git-inbox send --to bad@@x --re s --body b
+ai-git-inbox: refused (bad-address): not a slug@machine address: 'bad@@x'
+[exit 5]
+
+### 2. take of an unknown id
+$ (cd a; AI_GIT_INBOX_SESSION=example-alpha) ai-git-inbox take nope --json
+{"detail": "take refused at tip: nope is on no fetched inbox ref", "reason": "tip", "state": "refused"}
+[exit 7]
+
+### 2. confirm of an unknown id, text
+$ (cd a; AI_GIT_INBOX_SESSION=example-alpha) ai-git-inbox confirm nope
+ai-git-inbox: refused (tip): confirm refused at tip: nope is on no fetched inbox ref
+[exit 7]
+
+### 3. unreadable --body-file
+$ (cd a; AI_GIT_INBOX_SESSION=example-alpha) ai-git-inbox send --to example-beta@example-host-b --re s --body-file $TMP/absent.md --json
+{"detail": "$TMP/absent.md: [Errno 2] No such file or directory: '$TMP/absent.md'", "reason": "body-file-unreadable", "state": "refused"}
+[exit 5]
+
+### 5. parse with no input
+$ (cd a; AI_GIT_INBOX_SESSION=example-alpha) ai-git-inbox parse
+[exit 0]
+
+### 6. parse one file, json
+$ (cd a; AI_GIT_INBOX_SESSION=example-alpha) ai-git-inbox parse msg.md --json
+{"actions": [], "addressing": "header", "from": "example-alpha@example-host-a", "id": "x1", "path": "msg.md", "re": "hi", "sent": "2026-12-12T1600Z", "source": "file", "to": ["example-beta@example-host-b"]}
+[exit 0]
+
+### 6. parse one file, text
+$ (cd a; AI_GIT_INBOX_SESSION=example-alpha) ai-git-inbox parse msg.md
+x1  example-alpha@example-host-a -> example-beta@example-host-b  hi
+[exit 0]
+
+### 7. match, json
+$ (cd a; AI_GIT_INBOX_SESSION=example-alpha) ai-git-inbox match --to b@example-host-b,*@example-host-b --machine example-host-b --live b,c --json
+{"broadcast": ["c"], "classes": {"b": "direct", "c": "broadcast"}, "direct": ["b"], "for_this_machine": true, "machine": "example-host-b", "pending": [], "reason": "", "to": ["b@example-host-b", "*@example-host-b"]}
+[exit 0]
+
+### 7. match, text
+$ (cd a; AI_GIT_INBOX_SESSION=example-alpha) ai-git-inbox match --to b@example-host-b,*@example-host-b --machine example-host-b --live b,c
+c=broadcast, b=direct
+[exit 0]
+
+### 8. status of an unknown id, json
+$ (cd a; AI_GIT_INBOX_SESSION=example-alpha) ai-git-inbox status nope --json
+{"detail": "status refused at tip: nope is on no fetched inbox ref", "reason": "tip", "state": "refused"}
+[exit 7]
+
+### 8. status of an unknown id, text
+$ (cd a; AI_GIT_INBOX_SESSION=example-alpha) ai-git-inbox status nope
+ai-git-inbox: refused (tip): status refused at tip: nope is on no fetched inbox ref
+[exit 7]
+
+### 9. whoami
+$ (cd a; AI_GIT_INBOX_SESSION=example-alpha) ai-git-inbox whoami
+example-alpha@example-host-a
+[exit 0]
+
+### 9. whoami, no session
+$ (cd a; AI_GIT_INBOX_SESSION=) ai-git-inbox whoami --json
+{"detail": "set this host's id (`host` in ai-git-inbox.toml or AI_GIT_INBOX_HOST) and this session's name (AI_GIT_INBOX_SESSION)", "reason": "sender-unresolved", "state": "refused"}
+[exit 5]
+
+### 9. help
+$ (cd a; AI_GIT_INBOX_SESSION=example-alpha) ai-git-inbox --help
+usage: ai-git-inbox [-h] [--version] [--repo REPO]
+                    {send,parse,match,inbox,status,read,mark-read,take,settle,confirm,watch,register,notices,whoami} ...
+
+ai-git-inbox: send, read and track messages between AI sessions, carried by
+git refs.
+
+positional arguments:
+  {send,parse,match,inbox,status,read,mark-read,take,settle,confirm,watch,register,notices,whoami}
+    send                send a message
+    parse               parse message files, or every message on the fetched
+                        inbox refs
+    match               show which sessions an address list reaches on a
+                        machine
+    inbox               list the messages addressed to this session
+    status              show each recipient's state for one message
+    read                print messages and record that this session read them
+    mark-read           print messages and record that this session read them
+    take                take a message's actions after reading it
+    settle              return a read message whose actions need nothing from
+                        you
+    confirm             as the sender, confirm a recipient's take
+    watch               run the watcher: fetch, match and write notices
+    register            register this session so the watcher can deliver to it
+    notices             print this session's undelivered notices (the plugin
+                        hook runs this)
+    whoami              print the address this session sends as
+
+options:
+  -h, --help            show this help message and exit
+  --version             show program's version number and exit
+  --repo REPO           the git checkout (default: cwd)
+[exit 0]
+
+## dialect: git-inbox
+
+### 1. bad address, json
+$ (cd a; AI_GIT_INBOX_SESSION=example-alpha AI_GIT_INBOX_CLI_DIALECT=git-inbox) ai-git-inbox send --to bad@@x --re s --body b --json
+{
+  "detail": "not a slug@machine address: 'bad@@x'",
+  "refused": "bad-address",
+  "sent": false
+}
+[exit 5]
+
+### 1. bad address, text
+$ (cd a; AI_GIT_INBOX_SESSION=example-alpha AI_GIT_INBOX_CLI_DIALECT=git-inbox) ai-git-inbox send --to bad@@x --re s --body b
+git-inbox: refused (bad-address): not a slug@machine address: 'bad@@x'
+[exit 5]
+
+### 2. take of an unknown id
+$ (cd a; AI_GIT_INBOX_SESSION=example-alpha AI_GIT_INBOX_CLI_DIALECT=git-inbox) ai-git-inbox take nope --json
+{
+  "detail": "nope is on no fetched inbox ref",
+  "ok": false,
+  "refused": "message"
+}
+[exit 7]
+
+### 2. confirm of an unknown id, text
+$ (cd a; AI_GIT_INBOX_SESSION=example-alpha AI_GIT_INBOX_CLI_DIALECT=git-inbox) ai-git-inbox confirm nope
+git-inbox: confirm refused at message: nope is on no fetched inbox ref
+[exit 7]
+
+### 3. unreadable --body-file
+$ (cd a; AI_GIT_INBOX_SESSION=example-alpha AI_GIT_INBOX_CLI_DIALECT=git-inbox) ai-git-inbox send --to example-beta@example-host-b --re s --body-file $TMP/absent.md --json
+{
+  "detail": "$TMP/absent.md: [Errno 2] No such file or directory: '$TMP/absent.md'",
+  "refused": "body-file-unreadable",
+  "sent": false
+}
+[exit 5]
+
+### 5. parse with no input
+$ (cd a; AI_GIT_INBOX_SESSION=example-alpha AI_GIT_INBOX_CLI_DIALECT=git-inbox) ai-git-inbox parse
+git-inbox parse: name files or --source
+[exit 2]
+
+### 6. parse one file, json
+$ (cd a; AI_GIT_INBOX_SESSION=example-alpha AI_GIT_INBOX_CLI_DIALECT=git-inbox) ai-git-inbox parse msg.md --json
+[
+  {
+    "addressing": "header",
+    "from": "example-alpha@example-host-a",
+    "id": "x1",
+    "path": "msg.md",
+    "re": "hi",
+    "sent": "2026-12-12T1600Z",
+    "source": "file",
+    "to": [
+      "example-beta@example-host-b"
+    ]
+  }
+]
+[exit 0]
+
+### 6. parse one file, text
+$ (cd a; AI_GIT_INBOX_SESSION=example-alpha AI_GIT_INBOX_CLI_DIALECT=git-inbox) ai-git-inbox parse msg.md
+x1  example-alpha@example-host-a -> example-beta@example-host-b  RE: hi
+[exit 0]
+
+### 7. match, json
+$ (cd a; AI_GIT_INBOX_SESSION=example-alpha AI_GIT_INBOX_CLI_DIALECT=git-inbox) ai-git-inbox match --to b@example-host-b,*@example-host-b --machine example-host-b --live b,c --json
+{
+  "broadcast": [
+    "c"
+  ],
+  "classes": {
+    "b": "direct",
+    "c": "broadcast"
+  },
+  "direct": [
+    "b"
+  ],
+  "for_this_machine": true,
+  "machine": "example-host-b",
+  "pending": [],
+  "reason": "",
+  "to": [
+    "b@example-host-b",
+    "*@example-host-b"
+  ]
+}
+[exit 0]
+
+### 7. match, text
+$ (cd a; AI_GIT_INBOX_SESSION=example-alpha AI_GIT_INBOX_CLI_DIALECT=git-inbox) ai-git-inbox match --to b@example-host-b,*@example-host-b --machine example-host-b --live b,c
+example-host-b: direct b; broadcast c; pending -
+[exit 0]
+
+### 8. status of an unknown id, json
+$ (cd a; AI_GIT_INBOX_SESSION=example-alpha AI_GIT_INBOX_CLI_DIALECT=git-inbox) ai-git-inbox status nope --json
+{
+  "fetch": "ok",
+  "foreign": [],
+  "found": false,
+  "from": null,
+  "message_id": "nope",
+  "re": null,
+  "recipients": []
+}
+[exit 0]
+
+### 8. status of an unknown id, text
+$ (cd a; AI_GIT_INBOX_SESSION=example-alpha AI_GIT_INBOX_CLI_DIALECT=git-inbox) ai-git-inbox status nope
+nope: not on any fetched tip
+[exit 0]
+
+### 9. whoami
+$ (cd a; AI_GIT_INBOX_SESSION=example-alpha AI_GIT_INBOX_CLI_DIALECT=git-inbox) ai-git-inbox whoami
+example-alpha@example-host-a
+[exit 0]
+
+### 9. whoami, no session
+$ (cd a; AI_GIT_INBOX_SESSION= AI_GIT_INBOX_CLI_DIALECT=git-inbox) ai-git-inbox whoami --json
+{
+  "detail": "set this host's id (`host` in ai-git-inbox.toml or AI_GIT_INBOX_HOST) and this session's name (AI_GIT_INBOX_SESSION)",
+  "refused": "sender-unresolved",
+  "sent": false
+}
+[exit 5]
+
+### 9. help
+$ (cd a; AI_GIT_INBOX_SESSION=example-alpha AI_GIT_INBOX_CLI_DIALECT=git-inbox) ai-git-inbox --help
+usage: git-inbox [-h] [--version] [--repo REPO]
+                 {send,parse,match,inbox,status,read,mark-read,take,settle,confirm,watch,register,notices,whoami} ...
+
+ai-git-inbox: send, read and track messages between AI sessions, carried by
+git refs.
+
+positional arguments:
+  {send,parse,match,inbox,status,read,mark-read,take,settle,confirm,watch,register,notices,whoami}
+    send                send a message
+    parse               parse message files, or every message on the fetched
+                        inbox refs
+    match               show which sessions an address list reaches on a
+                        machine
+    inbox               list the messages addressed to this session
+    status              show each recipient's state for one message
+    read                print messages and record that this session read them
+    mark-read           print messages and record that this session read them
+    take                take a message's actions after reading it
+    settle              return a read message whose actions need nothing from
+                        you
+    confirm             as the sender, confirm a recipient's take
+    watch               run the watcher: fetch, match and write notices
+    register            register this session so the watcher can deliver to it
+    notices             print this session's undelivered notices (the plugin
+                        hook runs this)
+    whoami              print the address this session sends as
+
+options:
+  -h, --help            show this help message and exit
+  --version             show program's version number and exit
+  --repo REPO           the git checkout (default: cwd)
+[exit 0]
+
+## broadcast budget (broadcast_reasons = gate,incident; 1 per window)
+
+### 4. wildcard send, no reason
+$ (cd a; AI_GIT_INBOX_SESSION=example-alpha) ai-git-inbox send --to *@example-host-b --re s --body b --json
+{"detail": "address the sessions that must act (slug@machine); a wildcard send needs --broadcast-reason gate|incident", "reason": "broadcast-needs-reason", "state": "refused"}
+[exit 5]
+
+### 4. wildcard send, unknown reason
+$ (cd a; AI_GIT_INBOX_SESSION=example-alpha) ai-git-inbox send --to *@example-host-b --re s --body b --broadcast-reason whim --json
+{"detail": "'whim' is not one of gate, incident (broadcast_reasons)", "reason": "broadcast-reason-unknown", "state": "refused"}
+[exit 5]
+
+### 4. wildcard send, reason gate
+$ (cd a; AI_GIT_INBOX_SESSION=example-alpha) ai-git-inbox send --to *@example-host-b --re s --body b --broadcast-reason gate --json
+{"commit": "3b62476232fce7ea5c9198e33f9050499b93b092", "id": "2026-12-12T1846Z-example-alpha-example-host-a-9024", "path": ".ai-git-inbox/_broadcast/2026-12-12T184621Z-from-example-alpha.md", "reason": "", "ref": "refs/heads/ai-git-inbox/example-host-a", "rung": "git", "sent": true, "state": "sent", "verify": "git show origin/ai-git-inbox/example-host-a:.ai-git-inbox/_broadcast/2026-12-12T184621Z-from-example-alpha.md"}
+[exit 0]
+
+### 4. second wildcard send in the window
+$ (cd a; AI_GIT_INBOX_SESSION=example-alpha) ai-git-inbox send --to *@example-host-b --re s --body b --broadcast-reason gate --json
+{"detail": "example-alpha@example-host-a sent 1 wildcard message(s) in the last 86400 s, the limit is 1 (broadcast_max_per_window); address the sessions that must act instead", "reason": "broadcast-budget", "state": "refused"}
+[exit 5]
+
+### 4. wildcard send, no reason, no reasons configured
+$ (cd a; AI_GIT_INBOX_SESSION=example-alpha) ai-git-inbox send --to *@example-host-b --re s --body b --dry-run --json
+{"id": "2026-12-12T1846Z-example-alpha-example-host-a-dba2", "path": ".ai-git-inbox/_broadcast/2026-12-12T184622Z-from-example-alpha.md", "rung": "git", "state": "dry-run", "text": "FROM: example-alpha@example-host-a\nTO: *@example-host-b\nSENT: 2026-12-12T1846Z\nRE: s\nID: 2026-12-12T1846Z-example-alpha-example-host-a-dba2\n\nb\n"}
+[exit 0]
+
+## lifecycle with two actions
+sent 2026-12-12T1846Z-example-alpha-example-host-a-a9a7
+
+### 9. mark-read
+$ (cd b; AI_GIT_INBOX_SESSION=example-beta) ai-git-inbox mark-read 2026-12-12T1846Z-example-alpha-example-host-a-a9a7
+--- 2026-12-12T1846Z-example-alpha-example-host-a-a9a7 from example-alpha@example-host-a: work
+two tasks
+
+[exit 0]
+
+### 9. take --action of an action the message lacks
+$ (cd b; AI_GIT_INBOX_SESSION=example-beta) ai-git-inbox take 2026-12-12T1846Z-example-alpha-example-host-a-a9a7 --action other@x
+ai-git-inbox: refused (actions): take refused at actions: other@x is not one of this message's actions
+[exit 7]
+
+### 9. take --action task-1 --keep-status
+$ (cd b; AI_GIT_INBOX_SESSION=example-beta) ai-git-inbox take 2026-12-12T1846Z-example-alpha-example-host-a-a9a7 --action task-1@example-repo --keep-status --json
+{"id": "2026-12-12T1846Z-example-alpha-example-host-a-a9a7", "receipt": ".ai-git-inbox/_receipts/2026-12-12/2026-12-12T1846Z-example-alpha-example-host-a-a9a7/example-beta@example-host-b.taken.json", "state": "taken"}
+[exit 0]
+
+### 8. status, found, json
+$ (cd a; AI_GIT_INBOX_SESSION=example-alpha AI_GIT_INBOX_CLI_DIALECT=git-inbox) ai-git-inbox status 2026-12-12T1846Z-example-alpha-example-host-a-a9a7 --json
+{
+  "fetch": "ok",
+  "foreign": [],
+  "found": true,
+  "from": "example-alpha@example-host-a",
+  "message_id": "2026-12-12T1846Z-example-alpha-example-host-a-a9a7",
+  "re": "work",
+  "recipients": [
+    {
+      "events": {
+        "read": "2026-12-12T18:46:22Z",
+        "taken": "2026-12-12T18:46:22Z"
+      },
+      "locations": {
+        "read": "refs/ai-git-inbox/example-host-b:.ai-git-inbox/_receipts/2026-12-12/2026-12-12T1846Z-example-alpha-example-host-a-a9a7/example-beta@example-host-b.read.json",
+        "taken": "refs/ai-git-inbox/example-host-b:.ai-git-inbox/_receipts/2026-12-12/2026-12-12T1846Z-example-alpha-example-host-a-a9a7/example-beta@example-host-b.taken.json"
+      },
+      "recipient": "example-beta@example-host-b",
+      "state": "taken"
+    }
+  ]
+}
+[exit 0]
+
+### 8. status, found, text
+$ (cd a; AI_GIT_INBOX_SESSION=example-alpha AI_GIT_INBOX_CLI_DIALECT=git-inbox) ai-git-inbox status 2026-12-12T1846Z-example-alpha-example-host-a-a9a7
+2026-12-12T1846Z-example-alpha-example-host-a-a9a7: from example-alpha@example-host-a RE: work
+example-beta@example-host-b  taken  read=2026-12-12T18:46:22Z taken=2026-12-12T18:46:22Z
+[exit 0]
+
+### 6. parse --source --to-slug
+$ (cd a; AI_GIT_INBOX_SESSION=example-alpha) ai-git-inbox parse --source ai-git-inbox --to-slug example-beta
+2026-12-12T1846Z-example-alpha-example-host-a-a9a7  example-alpha@example-host-a -> example-beta@example-host-b  work
+[exit 0]
+
+### 6. parse --source main (main carries no messages)
+$ (cd a; AI_GIT_INBOX_SESSION=example-alpha) ai-git-inbox parse --source main
+[exit 0]
+sent 2026-12-12T1846Z-example-alpha-example-host-a-70c1
+
+### 9. settle before read
+$ (cd b; AI_GIT_INBOX_SESSION=example-beta) ai-git-inbox settle 2026-12-12T1846Z-example-alpha-example-host-a-70c1
+ai-git-inbox: refused (read): settle refused at read: example-beta@example-host-b has no read receipt for 2026-12-12T1846Z-example-alpha-example-host-a-70c1
+[exit 7]
+
+### 9. read
+$ (cd b; AI_GIT_INBOX_SESSION=example-beta) ai-git-inbox read 2026-12-12T1846Z-example-alpha-example-host-a-70c1
+--- 2026-12-12T1846Z-example-alpha-example-host-a-70c1 from example-alpha@example-host-a: done
+already done
+
+[exit 0]
+
+### 9. settle --left-unassigned with a blank reason
+$ (cd b; AI_GIT_INBOX_SESSION=example-beta) ai-git-inbox settle 2026-12-12T1846Z-example-alpha-example-host-a-70c1 --left-unassigned  
+ai-git-inbox: refused (args): settle refused at args: --left-unassigned requires a non-empty reason
+[exit 7]
+
+### 9. settle
+$ (cd b; AI_GIT_INBOX_SESSION=example-beta) ai-git-inbox settle 2026-12-12T1846Z-example-alpha-example-host-a-70c1 --json
+{"id": "2026-12-12T1846Z-example-alpha-example-host-a-70c1", "receipt": ".ai-git-inbox/_receipts/2026-12-12/2026-12-12T1846Z-example-alpha-example-host-a-70c1/example-beta@example-host-b.settled.json", "state": "settled"}
+[exit 0]
+
+### 9. status after settle
+$ (cd a; AI_GIT_INBOX_SESSION=example-alpha) ai-git-inbox status 2026-12-12T1846Z-example-alpha-example-host-a-70c1
+2026-12-12T1846Z-example-alpha-example-host-a-70c1  done
+  example-beta@example-host-b              settled
+[exit 0]

@@ -18,6 +18,12 @@ receipts = true
 commit_subject_prefix = "ai-git-inbox"
 receipts_subject_prefix = ""        # receipt commits read "<prefix> receipts: <n>"
 commit_trailers = []
+cli_dialect = "ai-git-inbox"        # or "git-inbox": that CLI's records, lines and name
+broadcast_reasons = []              # set to ask a wildcard send for --broadcast-reason
+broadcast_exempt_re_prefixes = []
+broadcast_exempt_senders = []
+broadcast_window_s = 86400
+broadcast_max_per_window = 4
 send_lock_name = "ai-git-inbox-send"  # senders sharing a name on one checkout take turns
 
 # Watcher-loop choices; the values shown are the defaults.
@@ -36,3 +42,4 @@ write_status = true                 # write status.json
 # actions = "your_package.adapters:action_provider"
 # evidence = "your_package.adapters:take_evidence"
 # commands = "your_package.adapters:machine_command_handler"
+# addressees = "your_package.adapters:addressee_check"

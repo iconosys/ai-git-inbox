@@ -153,7 +153,7 @@ class NoTakeEvidence:
         return ""
 
 
-ADAPTER_PORTS = ("actions", "evidence", "commands", "hold", "sessions")
+ADAPTER_PORTS = ("actions", "evidence", "commands", "hold", "sessions", "addressees")
 
 
 def load_adapter(spec: str, config: Config) -> Any:

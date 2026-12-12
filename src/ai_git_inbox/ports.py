@@ -158,16 +158,52 @@ class ActionCheck:
     detail: str = ""
 
 
-class ActionProvider(Protocol):
-    def check(self, actions: Sequence[Action], *, allow_assigned: bool) -> list[ActionCheck]:
-        """Each action's send-time check: a failure of `missing`, `unpublished`, `assigned`,
-        `not-open`, or "" when it passes."""
+@dataclass(frozen=True)
+class ActionSettle:
+    """How `settle` found one action: `settled` names its state (closed, owned elsewhere, ...),
+    or `failure` names why it cannot be settled. `facts` ride on the settled receipt."""
 
-    def take(self, action: Action, taker: str) -> str:
-        """Assign the action to `taker`; "" on success, else the failing step's name."""
+    action: Action
+    settled: str = ""
+    failure: str = ""
+    detail: str = ""
+    facts: Mapping[str, str] = field(default_factory=dict)
+
+
+class ActionProvider(Protocol):
+    def check(
+        self, actions: Sequence[Action], *, allow_assigned: bool, published_head: str = ""
+    ) -> list[ActionCheck]:
+        """Each action's send-time check: a failure of `missing`, `unpublished`, `assigned`,
+        `not-open`, or "" when it passes. `published_head` is the task-store head the sender's
+        own publish landed, from `send --published-head`; "" when not given."""
+
+    def take(self, action: Action, taker: str, *, keep_status: bool = False) -> str:
+        """Assign the action to `taker`; "" on success, else the failing step's name. With
+        `keep_status`, an action `taker` already holds is recorded as it is, unchanged."""
+
+    def settle(
+        self, action: Action, taker: str, *, left_unassigned: str | None = None
+    ) -> ActionSettle:
+        """Read the action without writing it: settled when nothing is left for `taker` to take.
+        `left_unassigned` is the reason an unassigned action is deliberately left so."""
 
     def verify(self, action: Action, taker: str) -> str:
         """ "" when the store agrees `taker` holds the action, else the disagreeing field."""
+
+
+@dataclass(frozen=True)
+class AddresseeVerdict:
+    """`refused` names each addressee no session matches; `warnings` each one not checked."""
+
+    refused: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
+
+
+class AddresseeCheck(Protocol):
+    def check(self, to: Sequence[Address]) -> AddresseeVerdict:
+        """Whether each named addressee is a known session; `send --allow-unknown-session`
+        skips this."""
 
 
 class TakeEvidence(Protocol):
@@ -208,6 +244,7 @@ class Ports:
     commands: MachineCommandHandler | None = None
     people: PeopleDirectory | None = None
     notifiers: tuple[HumanNotifier, ...] = ()
+    addressees: AddresseeCheck | None = None
 
     def need(self, name: str) -> Any:
         value = getattr(self, name)
@@ -224,4 +261,5 @@ _PORT_NAMES = {
     "evidence": "TakeEvidence",
     "commands": "MachineCommandHandler",
     "people": "PeopleDirectory",
+    "addressees": "AddresseeCheck",
 }

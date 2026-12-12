@@ -221,6 +221,16 @@ class GitStore:
         found.sort(key=order)
         yield from found
 
+    def ref_files(self, ref: str) -> list[InboxFile] | None:
+        """Every message file on `ref`, which need not be an inbox ref; None if it is absent."""
+        if self._git(["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"]).rc != 0:
+            return None
+        return [
+            InboxFile(ref=ref, machine="", path=path, blob=blob)
+            for path, blob in self._tree(ref)
+            if is_message_path(path, self.config.layout)
+        ]
+
     def blob_text(self, blob: str) -> str | None:
         shown = self._git(["cat-file", "blob", blob])
         return shown.out + "\n" if shown.rc == 0 else None
