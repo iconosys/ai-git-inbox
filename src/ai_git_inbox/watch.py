@@ -90,6 +90,7 @@ class PollReport:
     delivered: list[tuple[str, str]] = field(default_factory=list)
     outcomes: dict[str, str] = field(default_factory=dict)
     delivery_reason: str = ""
+    resent: list[str] = field(default_factory=list)
 
 
 def delivery_layers(
@@ -108,7 +109,7 @@ class Watcher:
     config: Config
     ports: Ports
     now: Callable[[], dt.datetime] = field(default=lambda: dt.datetime.now(dt.UTC))
-    drain: Callable[[], object] | None = None
+    drain: Callable[[], list] | None = None
 
     @property
     def state_dir(self) -> Path:
@@ -123,10 +124,11 @@ class Watcher:
         return self.config.host
 
     def poll(self) -> PollReport:
+        resent = []
         if self.drain is not None:
-            self.drain()
+            resent = [r.message_id for r in self.drain() if getattr(r, "state", "") == "sent"]
         reason = self.store.fetch()
-        report = PollReport(remote="ok" if not reason else f"unreachable ({reason})")
+        report = PollReport(remote="ok" if not reason else f"unreachable ({reason})", resent=resent)
         layers, report.delivery_reason = delivery_layers(
             self.config.delivery, {layer.name: layer for layer in self.ports.layers}
         )
@@ -320,6 +322,7 @@ class Watcher:
             "at": iso(self.now()),
             "host": self.host,
             "delivered": len(report.delivered),
+            "resent": report.resent,
             "outcomes": report.outcomes,
             "delivery_reason": report.delivery_reason,
         }

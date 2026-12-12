@@ -111,6 +111,7 @@ def test_given_a_secret_in_the_body_when_sending_then_it_exits_5_without_echoing
         secret,
     )
     assert code == 5 and "github-token" in err and secret not in out + err
+    assert err.count("secret-shape") == 1
 
 
 def test_given_dry_run_when_sending_then_no_ref_moves_and_the_file_prints(
@@ -324,3 +325,18 @@ def test_given_an_address_list_when_matched_then_direct_beats_broadcast(capsys, 
         "--json",
     )
     assert code == 0 and _json(out)["classes"] == {"a": "direct", "b": "broadcast"}
+
+
+def test_given_a_queued_send_when_watch_runs_with_the_remote_back_then_it_reports_the_resend(
+    capsys, clone_a, remote, tmp_path
+):
+    env = _env(tmp_path, HOST_A, "example-alpha")
+    url = git(clone_a, "remote", "get-url", "origin")
+    git(clone_a, "remote", "set-url", "origin", str(tmp_path / "gone.git"))
+    code, record = _send(capsys, clone_a, env)
+    assert (code, record["state"]) == (0, "queued")
+    git(clone_a, "remote", "set-url", "origin", url)
+    code, out, _ = run(capsys, clone_a, env, "watch", "--once")
+    assert code == 0 and f"resent {record['id']}" in out
+    files = git(remote, "ls-tree", "-r", "--name-only", f"refs/heads/ai-git-inbox/{HOST_A}")
+    assert record["path"] in files

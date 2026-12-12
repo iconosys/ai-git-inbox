@@ -1,4 +1,4 @@
-"""`ai-git-inbox`: send, read and track messages between AI sessions, carried by git refs.
+"""ai-git-inbox: send, read and track messages between AI sessions, carried by git refs.
 
 Exit codes: 0 done (a send that is queued for the drain also exits 0 with `"state": "queued"`);
 1 a git or store step failed, or a send is neither landed nor queued; 2 usage; 5 refused before
@@ -190,7 +190,7 @@ def send_command(app: App, args: argparse.Namespace) -> int:
         )
         rung, _store = app.core.check(message)
     except SendRefused as exc:
-        return _refuse(args, exc.reason, str(exc))
+        return _refuse(args, exc.reason, exc.detail or exc.reason)
     if args.dry_run:
         record = {"state": "dry-run", "id": message.envelope.id, "path": message.path, "rung": rung}
         _emit(
@@ -420,8 +420,14 @@ def watch_command(app: App, args: argparse.Namespace) -> int:
     def report(poll: Any) -> None:
         _emit(
             args,
-            {"remote": poll.remote, "delivered": poll.delivered, "outcomes": poll.outcomes},
+            {
+                "remote": poll.remote,
+                "delivered": poll.delivered,
+                "resent": poll.resent,
+                "outcomes": poll.outcomes,
+            },
             f"remote: {poll.remote}; delivered {len(poll.delivered)}"
+            + (f"; resent {', '.join(poll.resent)}" if poll.resent else "")
             + (f"; {poll.delivery_reason}" if poll.delivery_reason else ""),
         )
 
