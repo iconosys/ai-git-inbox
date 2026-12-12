@@ -21,6 +21,9 @@ classifiers = [
 [project.urls]
 Repository = "https://github.com/sergeiwallace/ai-git-inbox"
 
+[project.scripts]
+ai-git-inbox = "ai_git_inbox.cli:main"
+
 [dependency-groups]
 dev = ["pytest>=8", "pytest-xdist>=3", "ruff>=0.8"]
 
