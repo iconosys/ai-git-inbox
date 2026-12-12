@@ -17,6 +17,7 @@ allow_senders = ["*"]
 receipts = true
 commit_subject_prefix = "ai-git-inbox"
 commit_trailers = []
+send_lock_name = "ai-git-inbox-send"  # senders sharing a name on one checkout take turns
 
 [adapters]
 # actions = "your_package.adapters:action_provider"

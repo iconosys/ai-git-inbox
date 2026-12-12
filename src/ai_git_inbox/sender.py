@@ -4,6 +4,11 @@
 working tree untouched. No force flag exists on any path. A raced push re-fetches and retries
 within the attempt budget; a push that did not land is checked against the remote tip before it
 is reported unsent, because it may have landed from elsewhere.
+
+A host adapts the sender with fields rather than a subclass: `refuse` vetoes a body before any git
+call, `lock_name` names the send-lock file other senders on the checkout share, `budget` reads the
+attempt and lock-wait bounds on every send, `push_observer` wraps the push, and `log_prefix`
+starts every log line.
 """
 
 from __future__ import annotations
@@ -15,7 +20,7 @@ import random
 import re
 import time
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -24,6 +29,7 @@ from ai_git_inbox.address import format_addresses
 from ai_git_inbox.config import Layout
 from ai_git_inbox.envelope import (
     DEFAULT_LAYOUT,
+    Envelope,
     EnvelopeError,
     Message,
     parse_envelope,
@@ -35,6 +41,7 @@ from ai_git_inbox.gitrun import GitResult, GitRunner, refusal_reason, run_git
 
 DEFAULT_SEND_LOCK_TIMEOUT_S = 20.0
 DEFAULT_SEND_PUSH_ATTEMPTS = 6
+DEFAULT_SEND_LOCK_NAME = "ai-git-inbox-send"
 _SEND_LOCK_POLL_S = 0.05
 _SEND_RETRY_BASE_S = 0.2
 _SEND_RETRY_CAP_S = 4.0
@@ -70,6 +77,18 @@ class SendOutcome:
             "dropped": list(self.dropped),
             "verify": self.verify,
         }
+
+
+@dataclass(frozen=True)
+class SendBudget:
+    """The bounds one send runs under: total push attempts and the send-lock wait."""
+
+    push_attempts: int = DEFAULT_SEND_PUSH_ATTEMPTS
+    lock_timeout_s: float = DEFAULT_SEND_LOCK_TIMEOUT_S
+
+
+#: `(sender, files, commit, parent)` -> a context the push runs inside.
+PushObserver = Callable[["InboxSender", Mapping[str, str], str, str], AbstractContextManager[Any]]
 
 
 class GitFailure(Exception):
@@ -149,11 +168,23 @@ class InboxSender:
     trailers: tuple[str, ...] = ()
     push_attempts: int = DEFAULT_SEND_PUSH_ATTEMPTS
     lock_timeout_s: float = DEFAULT_SEND_LOCK_TIMEOUT_S
+    #: Each git call's bound, passed to `runner` as `timeout_s`; None passes none, so an injected
+    #: runner keeps its own timing.
     git_timeout_s: float | None = None
     runner: GitRunner = run_git
     log: Callable[[str], None] = field(default=lambda _message: None)
     sleep: Callable[[float], None] = time.sleep
     random: Callable[[], float] = random.random
+    #: The body cap a copy already on the tip is parsed with; None reads any size.
+    max_bytes: int | None = None
+    #: `<git-common-dir>/<lock_name>-<key>.lock`; senders sharing the name exclude each other.
+    lock_name: str = DEFAULT_SEND_LOCK_NAME
+    #: Called on every send; None keeps `push_attempts` and `lock_timeout_s`.
+    budget: Callable[[], SendBudget] | None = None
+    #: The joined text of every file to commit -> a refusal reason, or None to send.
+    refuse: Callable[[str], str | None] | None = None
+    push_observer: PushObserver | None = None
+    log_prefix: str = "send"
 
     @property
     def ref(self) -> str:
@@ -167,6 +198,8 @@ class InboxSender:
         return f"git show {self.remote}/{self.ref.removeprefix('refs/heads/')}:{path}"
 
     def _git(self, args: list[str], stdin: str | None = None) -> GitResult:
+        if self.git_timeout_s is None:
+            return self.runner(args, self.repo, stdin)
         return self.runner(args, self.repo, stdin, timeout_s=self.git_timeout_s)
 
     def _need(self, args: list[str], what: str, stdin: str | None = None) -> str:
@@ -196,6 +229,24 @@ class InboxSender:
                 raise _ReadRefContended(reason)
             raise GitFailure(reason)
         return tip
+
+    def landed_envelope(self, path: str) -> Envelope | None:
+        """The message at `path` on the remote's current tip; None when absent or unreadable."""
+        try:
+            tip = self.fetch_tip()
+        except GitFailure:
+            return None
+        if not tip:
+            return None
+        shown = self._git(["show", f"{tip}:{path}"])
+        if shown.rc != 0:
+            return None
+        try:
+            return parse_envelope(
+                shown.out, path=path, source="forward", max_bytes=self.max_bytes, layout=self.layout
+            )
+        except EnvelopeError:
+            return None
 
     def tip_tree(self, tip: str) -> tuple[dict[str, str], dict[str, str]]:
         """`(blobs, trees)`: every file's blob and every directory's tree object on `tip`."""
@@ -263,7 +314,11 @@ class InboxSender:
         blobs, trees = self.tip_tree(parent)
         before = dict(blobs)
         blobs = self._relaid(blobs)
-        cutoff = now - dt.timedelta(days=self.retention_days) if self.retention_days else None
+        cutoff = (
+            now - dt.timedelta(days=self.retention_days)
+            if self.retention_days is not None
+            else None
+        )
         dropped = tuple(
             sorted(
                 path
@@ -295,7 +350,11 @@ class InboxSender:
         if self.trailers:
             args += ["-m", "\n".join(self.trailers)]
         commit = self._need(args, "commit-tree")
-        pushed = self._git(["push", "--quiet", self.remote, f"{commit}:{self.ref}"])
+        observed = (
+            self.push_observer(self, files, commit, parent) if self.push_observer else nullcontext()
+        )
+        with observed:
+            pushed = self._git(["push", "--quiet", self.remote, f"{commit}:{self.ref}"])
         return commit, parent, dropped, written, pushed
 
     def _id_paths(self, tip: str, message_id: str, files: Mapping[str, str]) -> list[str]:
@@ -312,7 +371,7 @@ class InboxSender:
             shown = self._need(["show", f"{tip}:{path}"], "show")
             try:
                 envelope = parse_envelope(
-                    shown, path=path, source="send", max_bytes=None, layout=self.layout
+                    shown, path=path, source="send", max_bytes=self.max_bytes, layout=self.layout
                 )
             except EnvelopeError:
                 continue
@@ -362,7 +421,7 @@ class InboxSender:
         return paths
 
     @contextmanager
-    def _send_lock(self) -> Iterator[None]:
+    def _send_lock(self, timeout_s: float) -> Iterator[None]:
         if os.name == "nt":
             yield
             return
@@ -372,12 +431,12 @@ class InboxSender:
             ["rev-parse", "--path-format=absolute", "--git-common-dir"], "send-lock"
         )
         key = hashlib.sha256(f"{self.remote}\0{self.ref}".encode()).hexdigest()
-        lock = Path(common_dir) / f"ai-git-inbox-send-{key}.lock"
+        lock = Path(common_dir) / f"{self.lock_name}-{key}.lock"
         try:
             fd = os.open(lock, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
         except OSError as exc:
             raise GitFailure(f"send-lock-failed ({type(exc).__name__})") from exc
-        deadline = time.monotonic() + self.lock_timeout_s
+        deadline = time.monotonic() + timeout_s
         try:
             while True:
                 try:
@@ -402,20 +461,35 @@ class InboxSender:
         outcome: Callable[..., SendOutcome],
         message_id: str | None = None,
     ) -> SendOutcome:
+        """Hold the send lock across fetch, build, push and read-ref update.
+
+        `refuse` reads the files before any git call. A failure, a lock timeout included, reads
+        the remote before it reports unsent: another sender may have landed the same files.
+        """
+        refused = self.refuse("\n".join(files.values())) if self.refuse is not None else None
+        if refused is not None:
+            self.log(f"{self.log_prefix} unsent: {refused}")
+            return outcome(sent=False, reason=refused)
+        budget = (
+            self.budget()
+            if self.budget is not None
+            else SendBudget(self.push_attempts, self.lock_timeout_s)
+        )
         try:
-            with self._send_lock():
+            with self._send_lock(budget.lock_timeout_s):
                 return self._push_loop(
                     files,
                     subject=subject,
                     now=now,
                     rename=rename,
                     outcome=outcome,
+                    attempts=budget.push_attempts,
                     message_id=message_id,
                 )
         except GitFailure as exc:
             if landed := self._landed_outcome(files, rename, message_id, outcome, exc.reason):
                 return landed
-            self.log(f"send unsent: {exc.reason}")
+            self.log(f"{self.log_prefix} unsent: {exc.reason}")
             return outcome(sent=False, reason=exc.reason)
 
     def _landed_outcome(
@@ -429,7 +503,7 @@ class InboxSender:
         landed, paths = self._landed(files, rename, message_id)
         if not landed:
             return None
-        self.log(f"send: {reason}, but already on {self.ref} at {landed}")
+        self.log(f"{self.log_prefix}: {reason}, but already on {self.ref} at {landed}")
         return outcome(sent=True, commit=landed, written=paths)
 
     def _push_loop(
@@ -440,16 +514,21 @@ class InboxSender:
         now: dt.datetime,
         rename: Callable[[str], str] | None,
         outcome: Callable[..., SendOutcome],
+        attempts: int,
         message_id: str | None = None,
     ) -> SendOutcome:
+        def already_landed(reason: str) -> SendOutcome | None:
+            return self._landed_outcome(files, rename, message_id, outcome, reason)
+
         def unpushed(reason: str, **extra: Any) -> SendOutcome:
-            if landed := self._landed_outcome(files, rename, message_id, outcome, reason):
+            if landed := already_landed(reason):
                 return landed
-            self.log(f"send unsent: {reason}")
+            self.log(f"{self.log_prefix} unsent: {reason}")
             return outcome(sent=False, reason=reason, **extra)
 
         delay = _SEND_RETRY_BASE_S
-        attempts = max(1, self.push_attempts)
+        attempts = max(1, attempts)
+        previous_rejection = ""
         for attempt in range(1, attempts + 1):
             try:
                 commit, parent, dropped, written, pushed = self._attempt(
@@ -462,6 +541,13 @@ class InboxSender:
             else:
                 if pushed is None or pushed.rc == 0:
                     self._git(["update-ref", self.read_ref, commit])
+                    # Nothing to push after a rejection: a rival may have landed these files.
+                    if (
+                        pushed is None
+                        and previous_rejection
+                        and (landed := already_landed(previous_rejection))
+                    ):
+                        return landed
                     return outcome(
                         sent=True,
                         commit=commit,
@@ -479,7 +565,11 @@ class InboxSender:
                         commit=commit,
                         parent=parent,
                     )
-            self.log(f"send: {self.ref} moved under us (attempt {attempt}); re-fetching ({reason})")
+                previous_rejection = reason
+            self.log(
+                f"{self.log_prefix}: {self.ref} moved under us (attempt {attempt}); "
+                f"re-fetching ({reason})"
+            )
             self.sleep(delay * (1 + self.random()))
             delay = min(delay * 2, _SEND_RETRY_CAP_S)
         raise AssertionError("send needs at least one attempt")
