@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import os
 from pathlib import Path
 
+import pytest
 from conftest import git
 
 from ai_git_inbox import envelope as env
@@ -166,9 +168,13 @@ def test_given_a_hook_that_passes_when_sent_then_the_message_lands(clone_a, remo
     assert outcome.sent and git(remote, "rev-parse", REF) == outcome.commit
 
 
+_POSIX_LOCK = pytest.mark.skipif(
+    os.name == "nt", reason="the send lock is a POSIX flock; Windows sends run unlocked"
+)
+
+
 def _hold_lock(repo: Path, name: str):
     import fcntl
-    import os
 
     key = hashlib.sha256(f"origin\0{REF}".encode()).hexdigest()
     fd = os.open(repo / ".git" / f"{name}-{key}.lock", os.O_RDWR | os.O_CREAT, 0o600)
@@ -176,11 +182,10 @@ def _hold_lock(repo: Path, name: str):
     return fd
 
 
+@_POSIX_LOCK
 def test_given_the_named_lock_held_past_the_wait_bound_when_sent_then_it_is_refused_unsent(
     clone_a, remote
 ):
-    import os
-
     fd = _hold_lock(clone_a, "example-send")
     try:
         held = _sender(clone_a, lock_name="example-send", lock_timeout_s=0.1).send(_message())
@@ -202,9 +207,8 @@ def test_given_a_config_lock_name_when_the_store_builds_its_sender_then_it_locks
     assert store.sender.lock_name == "example-send"
 
 
+@_POSIX_LOCK
 def test_given_a_budget_reader_when_two_sends_run_then_each_reads_its_own_bounds(clone_a, remote):
-    import os
-
     from ai_git_inbox.sender import SendBudget
 
     def rejecting(args, repo, stdin=None, **kwargs):
