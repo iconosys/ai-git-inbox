@@ -106,7 +106,19 @@ def test_given_a_body_over_the_cap_when_built_then_it_is_refused_naming_both_siz
     with pytest.raises(env.SendRefused) as raised:
         env.build_message(sender=ALPHA, to=(BETA,), re="hi", body="x" * 11, max_bytes=10)
     assert raised.value.reason == "oversize"
+    assert "12 bytes" in str(raised.value) and "max_bytes is 10" in str(raised.value)
+
+
+def test_given_a_body_of_exactly_the_cap_without_a_newline_when_built_then_it_is_refused():
+    with pytest.raises(env.SendRefused) as raised:
+        env.build_message(sender=ALPHA, to=(BETA,), re="hi", body="x" * 10, max_bytes=10)
+    assert raised.value.reason == "oversize"
     assert "11 bytes" in str(raised.value) and "max_bytes is 10" in str(raised.value)
+
+    message = env.build_message(
+        sender=ALPHA, to=(BETA,), re="hi", body="x" * 9 + "\n", max_bytes=10
+    )
+    assert message.envelope.body == "x" * 9 + "\n"
 
 
 @pytest.mark.parametrize(
