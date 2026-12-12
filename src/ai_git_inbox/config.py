@@ -64,12 +64,15 @@ class Config:
     send_git_timeout_s: int = 120
     send_lock_timeout_s: int = 20
     send_push_attempts: int = 6
+    send_lock_name: str = "ai-git-inbox-send"
     put_timeout_s: int = 300
     receipts: bool = True
     delivery: tuple[str, ...] = ("hook",)
     allow_senders: tuple[str, ...] = ("*",)
     machines: tuple[str, ...] = ()
     commit_subject_prefix: str = "ai-git-inbox"
+    #: Put before `receipts: <n>` in a receipt commit's subject; empty writes `receipts: <n>`.
+    receipts_subject_prefix: str = ""
     commit_trailers: tuple[str, ...] = ()
     domain: str = "unclassified"
     #: Watcher-loop choices a consumer can pin; each default is the standalone watcher's.

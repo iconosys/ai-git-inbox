@@ -82,6 +82,7 @@ class GitStore:
             trailers=cfg.commit_trailers,
             push_attempts=cfg.send_push_attempts,
             lock_timeout_s=float(cfg.send_lock_timeout_s),
+            lock_name=cfg.send_lock_name,
             git_timeout_s=float(cfg.send_git_timeout_s),
             runner=self.runner,
         )
@@ -117,7 +118,11 @@ class GitStore:
             message_ref=str(detail.get("message_ref", "")),
             evidence=detail.get("evidence") or {},
         )
-        writer = rc.ReceiptWriter(sender=self.sender, state_dir=self.config.state_path)
+        writer = rc.ReceiptWriter(
+            sender=self.sender,
+            state_dir=self.config.state_path,
+            subject_prefix=self.config.receipts_subject_prefix,
+        )
         outcome = writer.commit([record], now=self.now())
         path = rc.receipt_path(message_id, recipient, event, self.config.layout)
         return ReceiptOutcome(

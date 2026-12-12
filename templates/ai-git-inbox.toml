@@ -16,7 +16,9 @@ delivery = ["hook"]
 allow_senders = ["*"]
 receipts = true
 commit_subject_prefix = "ai-git-inbox"
+receipts_subject_prefix = ""        # receipt commits read "<prefix> receipts: <n>"
 commit_trailers = []
+send_lock_name = "ai-git-inbox-send"  # senders sharing a name on one checkout take turns
 
 # Watcher-loop choices; the values shown are the defaults.
 fetch_also = []                     # e.g. ["refs/heads/main:refs/ai-git-inbox-read/main"]
