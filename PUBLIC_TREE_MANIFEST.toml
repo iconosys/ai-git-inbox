@@ -52,3 +52,7 @@ class = "empty-template"
 [[entry]]
 path = ".github/workflows/*.yml"
 class = "build-release-metadata"
+
+[[entry]]
+path = "docs/*.md"
+class = "documentation"
