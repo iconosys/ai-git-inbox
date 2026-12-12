@@ -27,8 +27,17 @@ def git(repo: Path, *args: str) -> str:
     ).stdout.strip()
 
 
+#: Variables that point git at a repository, set for a command run by a hook or `rebase --exec`;
+#: inherited, they turn every fixture clone into the enclosing checkout and its real remote.
+GIT_LOCAL_ENV = subprocess.run(
+    ["git", "rev-parse", "--local-env-vars"], capture_output=True, text=True, check=True
+).stdout.split()
+
+
 @pytest.fixture(autouse=True)
 def _isolated_git(monkeypatch):
+    for key in GIT_LOCAL_ENV:
+        monkeypatch.delenv(key, raising=False)
     for key, value in GIT_ENV.items():
         monkeypatch.setenv(key, value)
 
