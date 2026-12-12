@@ -22,12 +22,14 @@ body text
 | `ID` | `<SENT>-<slug>-<host>-<4 hex>` unless `send --id` set it; `[A-Za-z0-9._:-]` only |
 | `ACTIONS` | optional `<task-id>@<repo>` list a recipient takes |
 | `ACTIONS-NOTE` | `assigned-allowed` when `send --allow-assigned` let an assigned action through |
-| `FORWARDED-FOR`, `FIRSTMATE-LEASE` | read and kept by the parser for hosts that write them |
+| `FORWARDED-FOR`, `FIRSTMATE-LEASE` | optional; `build_message(forwarded_for=..., firstmate_lease=...)` writes them and the parser keeps them |
 
 The header ends at the first blank line, and the body is opaque. A header line with any other
 key, or a repeated key, refuses the file (`malformed:header-line`, `malformed:duplicate-header`),
 so an old reader never misreads a newer file. The body is capped at `max_bytes` (4096 by
-default) on send and on receipt.
+default) on send and on receipt. A `build_message(launch_event=...)` body is the JSON carrier
+`{"message": <body>, "launch_event": <event>}`, and the cap and the secret-shape check run on
+that carrier.
 
 The sender refuses, before any write, a body that matches a secret shape (an AWS access key id,
 a PEM private key, a GitHub token, an `sk-` key, a `Bearer` token, or a literal from
