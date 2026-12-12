@@ -8,23 +8,39 @@ A machine command (`RE: session: ...` addressed to `*@<this host>`) is applied a
 check, under the ledger lock: a poll that finds the id already settled returns, otherwise it
 appends `session-attempted` before it calls the `MachineCommandHandler`. A crash after that
 reservation leaves the id settled, so no restart runs the command again. With no handler the id
-is settled once as `session-unsupported-machine-command`, with no other side effect.
+is settled once as `session-unsupported-machine-command`, with no other side effect. A machine
+command with no `FROM:` is settled as `session-refused` and runs nothing, whatever the hold policy
+admits: a host-wide command needs a sender to answer for it.
+
+The ledger is read strictly: only a torn last line is skipped, and any other unreadable line
+raises :class:`LedgerUnreadable`, because a partial fold would deliver everything again. Past
+`ledger_compact_above` lines it is compacted without changing its fold.
 """
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
+import hashlib
 import json
 import os
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from ai_git_inbox.address import WILDCARD
 from ai_git_inbox.config import Config
-from ai_git_inbox.envelope import Envelope, EnvelopeError, match_recipients, parse_envelope
-from ai_git_inbox.journal import DELIVERED, Spool
+from ai_git_inbox.envelope import (
+    SENT_FORMAT,
+    Envelope,
+    EnvelopeError,
+    file_stamp,
+    match_recipients,
+    parse_envelope,
+)
+from ai_git_inbox.journal import DELIVERED, Spool, SpoolUnreadable
 from ai_git_inbox.ports import MACHINE_TARGET, DeliveryLayer, Notice, Ports
 from ai_git_inbox.receipts import iso
 from ai_git_inbox.store import GitStore, InboxFile
@@ -37,51 +53,180 @@ OUTCOME_NOT_FOR_MACHINE = "not-for-this-machine"
 OUTCOME_REFUSED_OVERSIZE = "refused(oversize)"
 OUTCOME_SESSION_ATTEMPTED = "session-attempted"
 OUTCOME_UNSUPPORTED_COMMAND = "session-unsupported-machine-command"
+OUTCOME_SESSION_REFUSED = "session-refused"
+#: Per-target records a consumer appends after a line is written: a claim settles it as
+#: `delivered`, the pending TTL as `expired-unclaimed`. Each names one `slug`.
+OUTCOME_DELIVERED = "delivered"
+OUTCOME_EXPIRED_UNCLAIMED = "expired-unclaimed"
+SETTLED_OUTCOMES = frozenset({OUTCOME_DELIVERED, OUTCOME_EXPIRED_UNCLAIMED})
+OUTCOME_LAUNCH_ATTEMPTED = "launch-attempted"
 HOOK_FLOOR = "hook"
 REASON_NO_HOOK_FLOOR = "delivery omits the hook floor"
+REASON_REPEATED_LAYER = "delivery lists a layer twice"
+REASON_HELD = "sender not admitted by the hold policy"
 DEFAULT_DELIVERY = ("hook",)
 STATUS_NAME = "status.json"
+PENDING_CLOCK_SENT = "sent"
+OVERSIZE_DELIVER = "deliver"
+LedgerUnreadable = SpoolUnreadable
+_SENT_FORMATS = (SENT_FORMAT, "%Y-%m-%dT%H:%MZ", "%Y-%m-%dT%H:%M:%SZ")
+_ledger_holds = threading.local()
 
 
 @dataclass
 class LedgerView:
+    """The ledger folded per id, and per `(id, slug)` pair."""
+
     done_ids: set[str] = field(default_factory=set)
+    #: Blobs of files whose id is done.
+    done_blobs: set[str] = field(default_factory=set)
     first_at: dict[str, str] = field(default_factory=dict)
     outcomes: dict[str, str] = field(default_factory=dict)
+    #: id -> every slug delivered to or held for, so a re-evaluation only adds.
     reached: dict[str, set[str]] = field(default_factory=dict)
+    written_ids: set[str] = field(default_factory=set)
+    written_pairs: set[tuple[str, str]] = field(default_factory=set)
+    #: Pairs written more than once.
+    rewritten: set[tuple[str, str]] = field(default_factory=set)
+    claimed: set[tuple[str, str]] = field(default_factory=set)
+    #: Claimed pairs whose claim came through the ledger's `read_via`.
+    read_claims: set[tuple[str, str]] = field(default_factory=set)
+    expired_unclaimed: set[tuple[str, str]] = field(default_factory=set)
+    #: Pending targets that expired before any line was written.
+    expired_targets: set[tuple[str, str]] = field(default_factory=set)
+    #: Pairs held now: a later write of the pair releases it.
+    held: set[tuple[str, str]] = field(default_factory=set)
+    launch_attempted: set[str] = field(default_factory=set)
+    #: id -> (source, path, blob) of the file its first record names.
+    files: dict[str, tuple[str, str, str]] = field(default_factory=dict)
+    lines: int = 0
 
 
 @dataclass
 class Ledger:
     path: Path
+    #: The `via` a `delivered` record carries when a read, not a take, claimed it.
+    read_via: str = ""
 
     @property
     def spool(self) -> Spool:
         return Spool(self.path)
 
-    def locked(self):
-        return self.spool.locked()
+    @contextlib.contextmanager
+    def locked(self, wait_s: float | None = None) -> Iterator[None]:
+        """The ledger's flock; re-entrant on this thread, so an append inside a hold reuses it."""
+        key = str(self.path.resolve())
+        held = getattr(_ledger_holds, "paths", frozenset())
+        if key in held:
+            yield
+            return
+        with self.spool.locked(wait_s):
+            _ledger_holds.paths = held | {key}
+            try:
+                yield
+            finally:
+                _ledger_holds.paths = held
+
+    def records(self) -> list[dict[str, Any]]:
+        """Every record; raises :class:`LedgerUnreadable` for any bad line but a torn tail."""
+        records = self.spool.load(strict=True)
+        for number, record in enumerate(records, start=1):
+            if not isinstance(record.get("id"), str) or not record["id"]:
+                raise LedgerUnreadable(f"{self.path} unreadable (line {number} has no id)")
+        return records
 
     def read(self) -> LedgerView:
-        view = LedgerView()
-        for record in self.spool.load():
-            message_id = str(record.get("id", ""))
-            if not message_id:
-                continue
-            view.first_at.setdefault(message_id, str(record.get("at", "")))
-            view.outcomes[message_id] = str(record.get("outcome", ""))
-            reached = view.reached.setdefault(message_id, set())
-            reached.update(
-                str(s) for s in [*(record.get("targets") or []), *(record.get("held") or [])]
-            )
-            if record.get("pending"):
-                view.done_ids.discard(message_id)
-            else:
-                view.done_ids.add(message_id)
+        records = self.records()
+        view = LedgerView(lines=len(records))
+        for record in records:
+            _fold(view, record, self.read_via)
         return view
 
     def append(self, records: list[dict[str, Any]]) -> None:
-        self.spool.append(records)
+        """Under the lock, so a compaction's rewrite never drops a record appended meanwhile."""
+        with self.locked():
+            self.spool.append(records)
+
+    def compact(self, *, above: int, keep: int, retention_days: int, now: dt.datetime) -> bool:
+        """Past `above` records keep the newest `keep`, every record newer than
+        `retention_days` and every record of an id with no sender stamp (the sender never ages
+        such a message out), then drop each repeat that is neither the first nor the last copy.
+        The fold is unchanged. True when it rewrote the file."""
+        with self.locked():
+            records = self.records()
+            if len(records) <= above:
+                return False
+            horizon = now - dt.timedelta(days=retention_days)
+            cut = max(len(records) - keep, 0)
+            kept = [r for r in records[:cut] if file_stamp(r["id"]) is None or _newer(r, horizon)]
+            kept = _without_middle_repeats([*kept, *records[cut:]])
+            if len(kept) == len(records):
+                return False
+            self.spool.save(kept)
+            return True
+
+
+def _fold(view: LedgerView, record: dict[str, Any], read_via: str) -> None:
+    message_id = record["id"]
+    outcome = str(record.get("outcome", ""))
+    at = str(record.get("at", ""))
+    if outcome == OUTCOME_LAUNCH_ATTEMPTED:
+        view.launch_attempted.add(message_id)
+        view.first_at.setdefault(message_id, at)
+        return
+    slug = record.get("slug")
+    if isinstance(slug, str) and outcome in SETTLED_OUTCOMES:
+        if outcome == OUTCOME_DELIVERED:
+            view.claimed.add((message_id, slug))
+            if read_via and record.get("via") == read_via:
+                view.read_claims.add((message_id, slug))
+        else:
+            view.expired_unclaimed.add((message_id, slug))
+        return
+    view.first_at.setdefault(message_id, at)
+    view.outcomes[message_id] = outcome
+    targets = [str(s) for s in record.get("targets") or []]
+    held = [str(s) for s in record.get("held") or []]
+    view.reached.setdefault(message_id, set()).update(targets, held)
+    if targets:
+        view.written_ids.add(message_id)
+    for target in targets:
+        pair = (message_id, target)
+        if pair in view.written_pairs:
+            view.rewritten.add(pair)
+        view.written_pairs.add(pair)
+    view.held.difference_update((message_id, t) for t in targets)
+    view.held.update((message_id, h) for h in held)
+    view.expired_targets.update((message_id, str(s)) for s in record.get("expired") or [])
+    blob = record.get("blob")
+    if isinstance(blob, str) and blob:
+        view.files.setdefault(
+            message_id, (str(record.get("source", "")), str(record.get("path", "")), blob)
+        )
+    if record.get("pending") or record.get("partial"):
+        view.done_ids.discard(message_id)
+        return
+    view.done_ids.add(message_id)
+    if isinstance(blob, str) and blob:
+        view.done_blobs.add(blob)
+
+
+def _newer(record: dict[str, Any], horizon: dt.datetime) -> bool:
+    at = record.get("at")
+    moment = _parse_at(at) if isinstance(at, str) else None
+    return moment is not None and moment >= horizon
+
+
+def _without_middle_repeats(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """A repeat differs only in `at`: its first copy keeps `first_at`, its last the last write."""
+    spans: dict[bytes, list[int]] = {}
+    keys = []
+    for index, record in enumerate(records):
+        body = {k: v for k, v in record.items() if k != "at"}
+        key = hashlib.blake2b(json.dumps(body, sort_keys=True).encode(), digest_size=16).digest()
+        keys.append(key)
+        spans.setdefault(key, [index, index])[1] = index
+    return [r for i, (r, key) in enumerate(zip(records, keys, strict=True)) if i in spans[key]]
 
 
 @dataclass
@@ -91,15 +236,30 @@ class PollReport:
     outcomes: dict[str, str] = field(default_factory=dict)
     delivery_reason: str = ""
     resent: list[str] = field(default_factory=list)
+    #: One record per held `(id, target)`, whether or not `write_held` wrote its file.
+    held: list[dict[str, Any]] = field(default_factory=list)
 
 
 def delivery_layers(
-    configured: tuple[str, ...], available: dict[str, DeliveryLayer]
+    configured: tuple[str, ...],
+    available: dict[str, DeliveryLayer],
+    *,
+    default: tuple[str, ...] = DEFAULT_DELIVERY,
+    strict: bool = False,
 ) -> tuple[list[DeliveryLayer], str]:
-    """The ordered layers, with the hook floor: a list without it falls back to the default."""
+    """The ordered layers, with the hook floor: a list without it falls back to `default`.
+
+    `strict` also refuses, to `default` with the reason, a list naming a layer not in
+    `available` or naming one twice.
+    """
     names, reason = configured, ""
-    if HOOK_FLOOR not in configured:
-        names, reason = DEFAULT_DELIVERY, REASON_NO_HOOK_FLOOR
+    unknown = sorted(set(configured) - set(available))
+    if strict and unknown:
+        names, reason = default, f"delivery names unknown layer(s) {unknown}"
+    elif strict and len(set(configured)) != len(configured):
+        names, reason = default, REASON_REPEATED_LAYER
+    elif HOOK_FLOOR not in configured:
+        names, reason = default, REASON_NO_HOOK_FLOOR
     return [available[name] for name in names if name in available], reason
 
 
@@ -129,13 +289,40 @@ class Watcher:
             resent = [r.message_id for r in self.drain() if getattr(r, "state", "") == "sent"]
         reason = self.store.fetch()
         report = PollReport(remote="ok" if not reason else f"unreachable ({reason})", resent=resent)
+        cfg = self.config
         layers, report.delivery_reason = delivery_layers(
-            self.config.delivery, {layer.name: layer for layer in self.ports.layers}
+            cfg.delivery,
+            {layer.name: layer for layer in self.ports.layers},
+            default=cfg.delivery_default,
+            strict=cfg.delivery_strict,
         )
-        for file in self.store.files():
+        files = self.store.files(self._local()) if cfg.read_local_first else self.store.files()
+        for file in files:
             self._one(file, layers, report)
-        self._write_status(report)
+        if cfg.ledger_compact_above:
+            self.ledger.compact(
+                above=cfg.ledger_compact_above,
+                keep=cfg.ledger_compact_keep,
+                retention_days=cfg.retention_days,
+                now=self.now(),
+            )
+        if cfg.write_status:
+            self._write_status(report)
         return report
+
+    def _local(self) -> set[str]:
+        sessions = self.ports.need("sessions")
+        return {
+            self.config.layout.broadcast_dir,
+            *sessions.registered(),
+            *(sessions.live() or ()),
+        }
+
+    def _aged_out(self, path: str) -> bool:
+        """Past retention, compaction may have dropped every record of the file's id."""
+        stamp = file_stamp(path)
+        horizon = self.now() - dt.timedelta(days=self.config.retention_days)
+        return stamp is not None and stamp < horizon
 
     def _record(self, file: InboxFile, message_id: str, outcome: str, **extra: Any) -> dict:
         return {
@@ -148,37 +335,54 @@ class Watcher:
             **extra,
         }
 
+    def _parse(self, text: str, file: InboxFile, max_bytes: int | None) -> Envelope:
+        return parse_envelope(
+            text,
+            path=file.path,
+            source=self.store.source_of(file.machine),
+            max_bytes=max_bytes,
+            layout=self.config.layout,
+        )
+
     def _one(self, file: InboxFile, layers: list[DeliveryLayer], report: PollReport) -> None:
+        if self.config.ledger_compact_above and self._aged_out(file.path):
+            return
         text = self.store.blob_text(file.blob)
         if text is None:
             return
-        source = self.store.source_of(file.machine)
         view = self.ledger.read()
+        extra: dict[str, Any] = {}
         try:
-            envelope = parse_envelope(
-                text,
-                path=file.path,
-                source=source,
-                max_bytes=self.config.max_bytes,
-                layout=self.config.layout,
-            )
-        except EnvelopeError as exc:
-            message_id = f"{source}:{file.path}"
-            if message_id not in view.done_ids:
-                outcome = (
-                    OUTCOME_REFUSED_OVERSIZE
-                    if exc.reason == "oversize"
-                    else f"refused({exc.reason})"
-                )
-                self.ledger.append([self._record(file, message_id, outcome)])
-                report.outcomes[message_id] = outcome
-            return
+            envelope = self._parse(text, file, self.config.max_bytes)
+        except EnvelopeError as first:
+            refusal: EnvelopeError | None = first
+            if first.reason == "oversize" and self.config.oversize == OVERSIZE_DELIVER:
+                try:
+                    envelope = self._parse(text, file, None)
+                    extra["oversize_body"] = True
+                    refusal = None
+                except EnvelopeError as again:
+                    refusal = again
+            if refusal is not None:
+                self._refuse(file, refusal, view, report)
+                return
         if envelope.id in view.done_ids:
             return
         if self._is_machine_command(envelope):
-            report.outcomes[envelope.id] = self._machine_command(file, envelope)
+            report.outcomes[envelope.id] = self._machine_command(file, envelope, report, extra)
             return
-        report.outcomes[envelope.id] = self._deliver(file, envelope, view, layers, report)
+        report.outcomes[envelope.id] = self._deliver(file, envelope, view, layers, report, extra)
+
+    def _refuse(
+        self, file: InboxFile, exc: EnvelopeError, view: LedgerView, report: PollReport
+    ) -> None:
+        message_id = f"{self.store.source_of(file.machine)}:{file.path}"
+        if message_id not in view.done_ids:
+            outcome = (
+                OUTCOME_REFUSED_OVERSIZE if exc.reason == "oversize" else f"refused({exc.reason})"
+            )
+            self.ledger.append([self._record(file, message_id, outcome)])
+            report.outcomes[message_id] = outcome
 
     def _is_machine_command(self, envelope: Envelope) -> bool:
         return envelope.re.startswith("session:") and any(
@@ -191,9 +395,7 @@ class Watcher:
     def _hold(self, target: str, sender: str) -> bool:
         return self.ports.need("hold").held(target, sender)
 
-    def _write_held(self, envelope: Envelope, target: str, file: InboxFile) -> None:
-        held = self.state_dir / "held"
-        held.mkdir(parents=True, exist_ok=True)
+    def _held(self, envelope: Envelope, target: str, file: InboxFile, report: PollReport) -> None:
         record = {
             "id": envelope.id,
             "target": target,
@@ -201,27 +403,45 @@ class Watcher:
             "path": file.path,
             "source": self.store.source_of(file.machine),
         }
+        report.held.append(
+            {**record, "subject": envelope.re, "reason": REASON_HELD, "at": iso(self.now())}
+        )
+        if not self.config.write_held:
+            return
+        held = self.state_dir / "held"
+        held.mkdir(parents=True, exist_ok=True)
         name = "".join(c if c.isalnum() or c in "._-" else "_" for c in f"{envelope.id}--{target}")
         (held / f"{name}.json").write_text(
             json.dumps(record, sort_keys=True) + "\n", encoding="utf-8"
         )
 
-    def _machine_command(self, file: InboxFile, envelope: Envelope) -> str:
+    def _machine_command(
+        self, file: InboxFile, envelope: Envelope, report: PollReport, extra: dict[str, Any]
+    ) -> str:
         sender = self._sender(envelope)
         if self._hold(MACHINE_TARGET, sender):
-            self._write_held(envelope, MACHINE_TARGET, file)
+            self._held(envelope, MACHINE_TARGET, file, report)
             self.ledger.append(
-                [self._record(file, envelope.id, OUTCOME_HELD, held=[MACHINE_TARGET])]
+                [self._record(file, envelope.id, OUTCOME_HELD, held=[MACHINE_TARGET], **extra)]
             )
             return OUTCOME_HELD
         handler = self.ports.commands
         with self.ledger.locked():
             if envelope.id in self.ledger.read().done_ids:
                 return ""
+            if envelope.from_ is None:
+                self.ledger.append(
+                    [self._record(file, envelope.id, OUTCOME_SESSION_REFUSED, **extra)]
+                )
+                return OUTCOME_SESSION_REFUSED
             if handler is None:
-                self.ledger.append([self._record(file, envelope.id, OUTCOME_UNSUPPORTED_COMMAND)])
+                self.ledger.append(
+                    [self._record(file, envelope.id, OUTCOME_UNSUPPORTED_COMMAND, **extra)]
+                )
                 return OUTCOME_UNSUPPORTED_COMMAND
-            self.ledger.append([self._record(file, envelope.id, OUTCOME_SESSION_ATTEMPTED)])
+            self.ledger.append(
+                [self._record(file, envelope.id, OUTCOME_SESSION_ATTEMPTED, **extra)]
+            )
             result = handler.apply(envelope)
             outcome = f"session-{result.outcome}"
             self.ledger.append(
@@ -232,6 +452,7 @@ class Watcher:
                         outcome,
                         exit_status=result.exit_status,
                         output=result.output,
+                        **extra,
                     )
                 ]
             )
@@ -244,6 +465,7 @@ class Watcher:
         view: LedgerView,
         layers: list[DeliveryLayer],
         report: PollReport,
+        extra: dict[str, Any],
     ) -> str:
         sessions = self.ports.need("sessions")
         result = match_recipients(
@@ -253,7 +475,7 @@ class Watcher:
             registered=list(sessions.registered()),
         )
         if not result.for_this_machine:
-            self.ledger.append([self._record(file, envelope.id, OUTCOME_NOT_FOR_MACHINE)])
+            self.ledger.append([self._record(file, envelope.id, OUTCOME_NOT_FOR_MACHINE, **extra)])
             return OUTCOME_NOT_FOR_MACHINE
         sender = self._sender(envelope)
         already = view.reached.get(envelope.id, set())
@@ -263,7 +485,7 @@ class Watcher:
                 continue
             if self._hold(slug, sender):
                 held.append(slug)
-                self._write_held(envelope, slug, file)
+                self._held(envelope, slug, file, report)
             else:
                 targets[slug] = message_class
         layer_outcomes: dict[str, dict[str, str]] = {}
@@ -283,7 +505,7 @@ class Watcher:
         if result.broadcast is None and MACHINE_TARGET not in already:
             pending.append(MACHINE_TARGET)
         expired: list[str] = []
-        first = _parse_at(view.first_at.get(envelope.id)) or self.now()
+        first = self._pending_since(envelope, view)
         if pending and (self.now() - first).total_seconds() > self.config.pending_ttl_s:
             expired, pending = pending, []
         if envelope.id in view.outcomes and not (targets or held or expired):
@@ -310,14 +532,22 @@ class Watcher:
                     pending_targets=pending,
                     layers=layer_outcomes,
                     reason=result.reason or report.delivery_reason,
+                    **extra,
                 )
             ]
         )
         return outcome
 
-    def _write_status(self, report: PollReport) -> None:
-        self.state_dir.mkdir(parents=True, exist_ok=True)
-        status = {
+    def _pending_since(self, envelope: Envelope, view: LedgerView) -> dt.datetime:
+        if self.config.pending_clock == PENDING_CLOCK_SENT:
+            sent = _parse_sent(envelope.sent)
+            if sent is not None:
+                return sent
+        return _parse_at(view.first_at.get(envelope.id)) or self.now()
+
+    def status(self, report: PollReport) -> dict[str, Any]:
+        """The `status.json` record of one poll."""
+        return {
             "remote": report.remote,
             "at": iso(self.now()),
             "host": self.host,
@@ -326,10 +556,26 @@ class Watcher:
             "outcomes": report.outcomes,
             "delivery_reason": report.delivery_reason,
         }
+
+    def _write_status(self, report: PollReport) -> None:
+        self.state_dir.mkdir(parents=True, exist_ok=True)
         path = self.state_dir / STATUS_NAME
         tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(status, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        tmp.write_text(
+            json.dumps(self.status(report), indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
         os.replace(tmp, path)
+
+
+def _parse_sent(value: str) -> dt.datetime | None:
+    """A `SENT:` value as a UTC moment; trailing prose after the stamp is ignored."""
+    token = value.split(maxsplit=1)[0] if value.strip() else ""
+    for fmt in _SENT_FORMATS:
+        try:
+            return dt.datetime.strptime(token, fmt).replace(tzinfo=dt.UTC)
+        except ValueError:
+            continue
+    return None
 
 
 def _parse_at(value: str | None) -> dt.datetime | None:

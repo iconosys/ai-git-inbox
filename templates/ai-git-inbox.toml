@@ -20,6 +20,18 @@ receipts_subject_prefix = ""        # receipt commits read "<prefix> receipts: <
 commit_trailers = []
 send_lock_name = "ai-git-inbox-send"  # senders sharing a name on one checkout take turns
 
+# Watcher-loop choices; the values shown are the defaults.
+fetch_also = []                     # e.g. ["refs/heads/main:refs/ai-git-inbox-read/main"]
+read_local_first = false            # read this machine's sessions' and broadcast mail first
+ledger_compact_above = 0            # compact delivered.jsonl past this many lines; 0 never
+ledger_compact_keep = 5000
+pending_clock = "first-seen"        # or "sent": age a pending target from its SENT: stamp
+delivery_default = ["hook"]         # the list used when `delivery` is refused
+delivery_strict = false             # also refuse an unknown layer or a repeat
+oversize = "refuse"                 # or "deliver", recording oversize_body
+write_held = true                   # write held/<id>--<target>.json
+write_status = true                 # write status.json
+
 [adapters]
 # actions = "your_package.adapters:action_provider"
 # evidence = "your_package.adapters:take_evidence"

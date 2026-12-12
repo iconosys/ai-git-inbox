@@ -49,6 +49,7 @@ def step(title, where, argv, note=""):
     )
     shown = " ".join(a if " " not in a else repr(a) for a in argv)
     text = f"[{where}] $ {shown}\n{result.stdout}{result.stderr}(exit {result.returncode})\n"
+    text = text.replace(str(root), "<demo>")
     steps.append({"title": title, "text": text, "exit": result.returncode})
     return result
 
@@ -147,6 +148,52 @@ step(
     ["ai-git-inbox", "watch", "--once"],
 )
 step("18. and its hook shows it", "host-b", ["ai-git-inbox", "notices"])
+legacy = root / "host-a" / ".ai-git-inbox"
+(legacy / "example-beta").mkdir(parents=True)
+(legacy / "example-beta" / "2026-12-12T090000Z-from-example-alpha.md").write_text(
+    "FROM: example-alpha@example-host-a\nTO: example-beta@example-host-b\n"
+    "RE: left in main\nID: legacy-note-1\n\nan older sender committed this to main\n"
+)
+(legacy / "_broadcast").mkdir()
+(legacy / "_broadcast" / "2026-12-12T090100Z-from-unknown.md").write_text(
+    "TO: *@example-host-b\nRE: session: relaunch\nID: legacy-cmd-1\n\nrelaunch example-beta\n"
+)
+sh(["git", "add", ".ai-git-inbox"], root / "host-a")
+sh(["git", "commit", "-q", "-m", "two files in main's tree"], root / "host-a")
+sh(["git", "push", "-q", "origin", "HEAD:main"], root / "host-a")
+envs["host-b"]["AI_GIT_INBOX_FETCH_ALSO"] = "refs/heads/main:refs/ai-git-inbox-read/main"
+step(
+    "19. with fetch_also, watch reads main's tree; a command with no FROM: is refused",
+    "host-b",
+    ["ai-git-inbox", "watch", "--once", "--json"],
+)
+step("20. the hook shows the message read from main", "host-b", ["ai-git-inbox", "notices"])
+ledger = root / "state-host-b" / "delivered.jsonl"
+with ledger.open("a") as handle:
+    handle.write('{"id": "torn-by-a-crash", "outc')
+step(
+    "21. the ledger ends on a torn line, as after a crash",
+    "host-b",
+    ["tail", "-n", "1", str(ledger)],
+)
+step(
+    "22. host A sends again",
+    "host-a",
+    ["ai-git-inbox", "send", "--to", "example-beta@example-host-b", "--re", "after", "--body", "x"],
+)
+step(
+    "23. watch skips the torn line and cuts it before appending the new record",
+    "host-b",
+    ["ai-git-inbox", "watch", "--once"],
+)
+step("24. the ledger now ends on a whole record", "host-b", ["tail", "-n", "1", str(ledger)])
+records = ledger.read_text().splitlines()
+ledger.write_text("\n".join([records[0], "{not json", *records[1:]]) + "\n")
+step(
+    "25. a corrupt middle ledger line stops the watcher, naming the line",
+    "host-b",
+    ["ai-git-inbox", "watch", "--once"],
+)
 (out / "transcript.md").write_text(
     "# CLI walkthrough\n\nTwo clones of one local bare remote, driven with the installed wheel.\n\n"
     + "\n".join(f"## {s['title']}\n\n```text\n{s['text']}```\n" for s in steps)

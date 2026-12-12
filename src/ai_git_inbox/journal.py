@@ -1,9 +1,11 @@
 """Small JSONL files under the state dir, read and rewritten under one lock.
 
-Two spools use it: `send-pending.jsonl` (a send journaled before its first write, removed once
-the store confirms it) and `receipts-pending.jsonl` (receipts a failed push left behind). The
-lock is held to read and to rewrite, never across a push. A rewrite is atomic (temp + fsync +
-rename) and leaves the file 0600.
+Three spools use it: `send-pending.jsonl` (a send journaled before its first write, removed once
+the store confirms it), `receipts-pending.jsonl` (receipts a failed push left behind) and the
+watcher's `delivered.jsonl` ledger. The lock is held to read and to rewrite, never across a push.
+A rewrite is atomic (temp + fsync + rename) and leaves the file 0600. An append first truncates a
+torn last line (the fragment of a crashed append), so the new record never joins it into a
+corrupt middle line.
 
 The lock is an exclusive `flock` on `<spool>.lock`, or a one-byte `msvcrt` lock where there is no
 `fcntl` (Windows), taken past the holder line so a waiter can still read it. The holder writes
@@ -47,6 +49,10 @@ _BUSY_ERRNOS = (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES, errno.EDEADLK)
 
 class LockBusy(OSError):
     """The spool's lock stayed held past the wait."""
+
+
+class SpoolUnreadable(RuntimeError):
+    """A strict load met a line it cannot read anywhere but at the torn tail."""
 
 
 def _try_lock(fd: int) -> bool:
@@ -148,18 +154,31 @@ class Spool:
         finally:
             os.close(fd)
 
-    def load(self) -> list[dict[str, Any]]:
-        """Every whole JSON object line; a torn, malformed or undecodable line is skipped."""
+    def load(self, *, strict: bool = False) -> list[dict[str, Any]]:
+        """Every record in order. Lenient by default: an unreadable line is skipped.
+
+        `strict` skips only a torn LAST line and raises :class:`SpoolUnreadable` for any other
+        line that is not a JSON object, and for a file it cannot read: a reader that would
+        rebuild its state from a partial fold must stop instead.
+        """
         try:
             lines = self.path.read_bytes().splitlines()
         except FileNotFoundError:
             return []
+        except OSError as exc:
+            if not strict:
+                raise
+            raise SpoolUnreadable(f"{self.path} unreadable ({type(exc).__name__})") from exc
         records = []
-        for line in lines:
-            with contextlib.suppress(ValueError):
+        for number, line in enumerate(lines, start=1):
+            try:
                 record = json.loads(line.decode("utf-8"))
-                if isinstance(record, dict):
-                    records.append(record)
+            except ValueError:
+                record = None
+            if isinstance(record, dict):
+                records.append(record)
+            elif strict and number < len(lines):
+                raise SpoolUnreadable(f"{self.path} unreadable (line {number} is not JSON)")
         return records
 
     def save(self, records: Iterable[dict[str, Any]]) -> None:
@@ -182,10 +201,25 @@ class Spool:
         """Append whole lines; a reader never sees a partial record of an earlier append."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = "".join(json.dumps(r, sort_keys=True) + "\n" for r in records)
+        self._drop_torn_tail()
         with open(self.path, "a", encoding="utf-8") as handle:
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
+
+    def _drop_torn_tail(self) -> None:
+        try:
+            handle = open(self.path, "r+b")
+        except FileNotFoundError:
+            return
+        with handle:
+            if handle.seek(0, os.SEEK_END) == 0:
+                return
+            handle.seek(-1, os.SEEK_END)
+            if handle.read(1) == b"\n":
+                return
+            handle.seek(0)
+            handle.truncate(handle.read().rfind(b"\n") + 1)
 
 
 def send_queue(state_dir: Path) -> Spool:

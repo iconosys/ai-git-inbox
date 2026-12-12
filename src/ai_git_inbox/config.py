@@ -75,6 +75,25 @@ class Config:
     receipts_subject_prefix: str = ""
     commit_trailers: tuple[str, ...] = ()
     domain: str = "unclassified"
+    #: Watcher-loop choices a consumer can pin; each default is the standalone watcher's.
+    #: `<remote ref>:<local ref>` pairs fetched beside the inbox refs and read as message tips.
+    fetch_also: tuple[str, ...] = ()
+    #: Read files under a registered session's or the broadcast directory before the rest.
+    read_local_first: bool = False
+    #: Compact the delivered ledger once it passes this many lines (0: never).
+    ledger_compact_above: int = 0
+    ledger_compact_keep: int = 5000
+    #: A pending target's TTL runs from `first-seen` (its first ledger record) or `sent`.
+    pending_clock: str = "first-seen"
+    #: The layer list used when `delivery` is refused.
+    delivery_default: tuple[str, ...] = ("hook",)
+    #: Refuse a `delivery` list naming an unknown layer or a repeat, not only one without the hook.
+    delivery_strict: bool = False
+    #: `refuse` an over-cap body, or `deliver` it with `oversize_body` recorded.
+    oversize: str = "refuse"
+    #: Write `held/<id>--<target>.json` and `status.json`; off, the poll report alone carries them.
+    write_held: bool = True
+    write_status: bool = True
     #: `[adapters]`: port name -> `module:factory`, each factory called with this config.
     adapters: tuple[tuple[str, str], ...] = ()
 
