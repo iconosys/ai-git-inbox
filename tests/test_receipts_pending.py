@@ -285,3 +285,24 @@ def test_given_a_receipts_subject_prefix_when_a_receipt_is_put_then_the_commit_s
 def test_given_neither_a_state_dir_nor_a_pending_set_when_a_writer_is_built_then_it_refuses():
     with pytest.raises(TypeError, match="state_dir or pending"):
         receipts.ReceiptWriter(sender=SimpleNamespace())
+
+
+def test_given_a_writer_layout_and_a_sender_without_one_when_committed_then_paths_use_the_writers(
+    tmp_path,
+):
+    pushed: dict[str, str] = {}
+
+    def commit_files(files, *, subject, now=None):
+        pushed.update(files)
+        return SimpleNamespace(sent=True, path=",".join(files), commit="c0ffee", reason="")
+
+    layout = receipts.Layout(inbox_dir="example/inbox")
+    writer = receipts.ReceiptWriter(
+        sender=SimpleNamespace(commit_files=commit_files), state_dir=tmp_path, layout=layout
+    )
+
+    outcome = writer.commit([_record()])
+
+    expected = receipts.receipt_path(MESSAGE_ID, RECIPIENT, rs.EVENT_READ, layout)
+    assert expected.startswith("example/inbox/_receipts/")
+    assert (outcome.committed, list(pushed)) == ((expected,), [expected])

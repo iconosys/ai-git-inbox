@@ -191,13 +191,14 @@ class ReceiptWriter:
 
     Give it `state_dir` (the pending set is `<state_dir>/receipts-pending.jsonl`) or a
     `PendingReceipts` of your own. `subject_prefix` goes before `receipts: <n>` in the commit
-    subject.
+    subject. `layout` places the receipt paths; unset, it is the sender's.
     """
 
     sender: InboxSender
     state_dir: Path | None = None
     pending: PendingReceipts = None  # type: ignore[assignment]
     subject_prefix: str = ""
+    layout: Layout | None = None
 
     def __post_init__(self) -> None:
         if self.pending is None:
@@ -206,7 +207,8 @@ class ReceiptWriter:
             self.pending = PendingReceipts(self.state_dir / RECEIPTS_PENDING)
 
     def _path(self, record: rs.RecipientRecord) -> str:
-        return receipt_path(record.message_id, record.recipient, record.event, self.sender.layout)
+        layout = self.layout or self.sender.layout
+        return receipt_path(record.message_id, record.recipient, record.event, layout)
 
     def _subject(self, count: int) -> str:
         label = f"{self.subject_prefix} receipts" if self.subject_prefix else "receipts"
