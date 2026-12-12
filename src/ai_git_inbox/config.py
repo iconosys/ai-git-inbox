@@ -72,6 +72,8 @@ class Config:
     commit_subject_prefix: str = "ai-git-inbox"
     commit_trailers: tuple[str, ...] = ()
     domain: str = "unclassified"
+    #: `[adapters]`: port name -> `module:factory`, each factory called with this config.
+    adapters: tuple[tuple[str, str], ...] = ()
 
     @property
     def layout(self) -> Layout:
@@ -97,6 +99,10 @@ _FIELDS = {f.name: f for f in dataclasses.fields(Config)}
 def _coerce(name: str, value: Any) -> Any:
     """`value` typed like the default of `name`, else the default."""
     default = getattr(DEFAULTS, name)
+    if name == "adapters":
+        if isinstance(value, dict) and all(isinstance(v, str) for v in value.values()):
+            return tuple(sorted((str(k), v) for k, v in value.items()))
+        return default
     if isinstance(default, bool):
         if isinstance(value, bool):
             return value
