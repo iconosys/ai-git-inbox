@@ -464,7 +464,9 @@ def parse_command(app: App, args: argparse.Namespace) -> int:
     records = []
     for name in args.files:
         shown = (
-            os.path.relpath(Path(name).resolve(), app.repo.resolve()) if _git_inbox(args) else name
+            Path(os.path.relpath(Path(name).resolve(), app.repo.resolve())).as_posix()
+            if _git_inbox(args)
+            else name
         )
         try:
             text = Path(name).read_text(encoding="utf-8")
