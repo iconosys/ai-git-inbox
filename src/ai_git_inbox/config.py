@@ -71,6 +71,8 @@ class Config:
     allow_senders: tuple[str, ...] = ("*",)
     machines: tuple[str, ...] = ()
     commit_subject_prefix: str = "ai-git-inbox"
+    #: Put before `receipts: <n>` in a receipt commit's subject; empty writes `receipts: <n>`.
+    receipts_subject_prefix: str = ""
     commit_trailers: tuple[str, ...] = ()
     domain: str = "unclassified"
     #: `[adapters]`: port name -> `module:factory`, each factory called with this config.

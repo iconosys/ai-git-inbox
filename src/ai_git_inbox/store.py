@@ -118,7 +118,11 @@ class GitStore:
             message_ref=str(detail.get("message_ref", "")),
             evidence=detail.get("evidence") or {},
         )
-        writer = rc.ReceiptWriter(sender=self.sender, state_dir=self.config.state_path)
+        writer = rc.ReceiptWriter(
+            sender=self.sender,
+            state_dir=self.config.state_path,
+            subject_prefix=self.config.receipts_subject_prefix,
+        )
         outcome = writer.commit([record], now=self.now())
         path = rc.receipt_path(message_id, recipient, event, self.config.layout)
         return ReceiptOutcome(
