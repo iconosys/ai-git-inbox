@@ -16,6 +16,7 @@ delivery = ["hook"]
 allow_senders = ["*"]
 receipts = true
 commit_subject_prefix = "ai-git-inbox"
+receipts_subject_prefix = ""        # receipt commits read "<prefix> receipts: <n>"
 commit_trailers = []
 
 [adapters]

@@ -15,10 +15,12 @@ from types import SimpleNamespace
 import pytest
 from conftest import git
 
+from ai_git_inbox import config as cfg
 from ai_git_inbox import journal, receipts
 from ai_git_inbox import state as rs
 from ai_git_inbox.gitrun import GitResult, run_git
 from ai_git_inbox.sender import InboxSender
+from ai_git_inbox.store import GitStore
 
 MESSAGE_ID = "2026-01-02T0304Z-example-alpha-example-host-a-0a1b"
 RECIPIENT = "example-beta@example-host-b"
@@ -256,6 +258,28 @@ def test_given_a_pending_file_with_a_torn_multibyte_tail_when_loaded_then_the_wh
         handle.write(b'{"torn": "\xe2\x82')
 
     assert pending.load() == [_record()]
+
+
+@pytest.mark.parametrize(
+    ("toml", "subject"),
+    [
+        ("", "receipts: 1"),
+        ('receipts_subject_prefix = "example-inbox"\n', "example-inbox receipts: 1"),
+    ],
+)
+def test_given_a_receipts_subject_prefix_when_a_receipt_is_put_then_the_commit_subject_carries_it(
+    clone_b, remote, tmp_path, toml, subject
+):
+    config_file = tmp_path / "ai-git-inbox.toml"
+    config_file.write_text(
+        f'host = "example-host-b"\nstate_dir = "{tmp_path / "state"}"\n{toml}', encoding="utf-8"
+    )
+    store = GitStore(repo=clone_b, config=cfg.load(clone_b, env={}, path=config_file))
+
+    outcome = store.put_receipt(MESSAGE_ID, RECIPIENT, rs.EVENT_READ, {})
+
+    assert outcome.written
+    assert git(remote, "log", "-1", "--format=%s", REF) == subject
 
 
 def test_given_neither_a_state_dir_nor_a_pending_set_when_a_writer_is_built_then_it_refuses():
