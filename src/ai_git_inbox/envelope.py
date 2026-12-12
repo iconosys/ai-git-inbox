@@ -477,7 +477,8 @@ def build_message(
         raise SendRefused("malformed-subject", "RE must be one line")
     if launch_event is not None:
         body = json.dumps({"message": body, "launch_event": launch_event}, separators=(",", ":"))
-    size = len(body.encode("utf-8"))
+    stored = body if body.endswith("\n") else body + "\n"
+    size = len(stored.encode("utf-8"))
     if size > max_bytes:
         raise SendRefused("oversize", f"body is {size} bytes, max_bytes is {max_bytes}")
     shape = secret_shape(f"{re}\n{body}", deny_literals)
@@ -498,7 +499,7 @@ def build_message(
         re=re,
         id=message_id
         or message_id_for(sent=sent, sender=sender, to=to, re=re, body=body, salt=stamp),
-        body=body if body.endswith("\n") else body + "\n",
+        body=stored,
         actions=actions,
         actions_note=actions_note,
         forwarded_for=forwarded_for,

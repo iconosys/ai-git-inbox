@@ -27,7 +27,8 @@ body text
 The header ends at the first blank line, and the body is opaque. A header line with any other
 key, or a repeated key, refuses the file (`malformed:header-line`, `malformed:duplicate-header`),
 so an old reader never misreads a newer file. The body is capped at `max_bytes` (4096 by
-default) on send and on receipt. A `build_message(launch_event=...)` body is the JSON carrier
+default) on send and on receipt. The send checks the body as stored, with the trailing newline
+the builder adds, so a body that fits on send also fits on receipt. A `build_message(launch_event=...)` body is the JSON carrier
 `{"message": <body>, "launch_event": <event>}`, and the cap and the secret-shape check run on
 that carrier.
 

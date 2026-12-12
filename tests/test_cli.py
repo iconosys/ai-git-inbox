@@ -92,7 +92,7 @@ def test_given_an_oversize_body_when_sending_then_it_exits_5_naming_both_sizes(
     env = _env(tmp_path, HOST_A, "example-alpha", AI_GIT_INBOX_MAX_BYTES="3")
     code, record = _send(capsys, clone_a, env)
     assert (code, record["reason"]) == (5, "oversize")
-    assert "5 bytes" in record["detail"] and "max_bytes is 3" in record["detail"]
+    assert "6 bytes" in record["detail"] and "max_bytes is 3" in record["detail"]
 
 
 def test_given_a_secret_in_the_body_when_sending_then_it_exits_5_without_echoing_it(
