@@ -40,7 +40,18 @@ fast-forward; your branch, index and working tree are not touched. The command p
 `verify:` line that shows the file on the remote. A send that could not be confirmed is
 journaled and reported `queued`; `watch` resends it, so do not send it again.
 
-`--dry-run` prints the file and writes nothing. `--json` prints one JSON record.
+`--dry-run` prints the file and writes nothing. `--json` prints one JSON record. An unreadable
+`--body-file` is refused (exit 5, `body-file-unreadable`).
+
+A wildcard send (`*@host`, `*@*`) goes out as it is unless `broadcast_reasons` is set. With it
+set, a wildcard send needs `--broadcast-reason <one of them>`, and each sender may send
+`broadcast_max_per_window` of them per `broadcast_window_s`, counted in
+`<state_dir>/broadcast-sends.jsonl`. A subject starting with one of
+`broadcast_exempt_re_prefixes`, or a sender named in `broadcast_exempt_senders`, is not asked.
+
+With an `addressees` adapter (see [Ports](ports.md)), a send to a session the adapter does not
+know is refused (exit 5, `unknown-session`) unless you pass `--allow-unknown-session`.
+`--published-head <hash>` hands the action provider the task-store head your own publish landed.
 
 ## Receive
 
@@ -61,11 +72,40 @@ The plugin's hook prints a session's notices (`ai-git-inbox notices`). Then:
 
 ```sh
 ai-git-inbox inbox                  # this session's messages and their state
-ai-git-inbox read <id>              # print it and record a read receipt
+ai-git-inbox read <id>              # print it and record a read receipt (alias: mark-read)
 ai-git-inbox take <id>              # take its ACTIONS (needs an action-provider adapter)
+ai-git-inbox settle <id>            # return it: its actions need nothing from you
 ai-git-inbox status <id>            # each recipient's state, from any machine
 ai-git-inbox confirm <id>           # as the sender, confirm a take
+ai-git-inbox whoami                 # the address this session sends as
 ```
+
+`take --action ID@REPO` (repeatable) takes only those actions, and `--keep-status` records an
+action you already hold as it is. `settle` asks the action provider about each action without
+writing it; one it cannot settle refuses the settle, and `--left-unassigned <reason>` settles
+an action deliberately left unassigned.
+
+`parse <files>` parses files on disk; `parse --source <inbox>` reads the fetched inbox refs
+(the source name is the last part of `inbox_ref_prefix`, `ai-git-inbox` by default) and
+`parse --source main` the remote's main branch. With `--source`, `--to-slug` keeps one
+recipient's directory and `--since-hours` the files stamped that recently. `match` probes this
+host's session directory when `--live` is not given.
+
+## Output dialects
+
+`cli_dialect = "git-inbox"` makes the CLI print what the `git-inbox` CLI this package was
+extracted from printed, for callers that parse it:
+
+| | `ai-git-inbox` (default) | `git-inbox` |
+|---|---|---|
+| program name and line prefix | `ai-git-inbox` | `git-inbox` |
+| `--json` | one compact object per line | one indented document; `parse` prints a list |
+| a refused send | `{"state": "refused", "reason", "detail"}` | `{"sent": false, "refused", "detail"}` |
+| a refused lifecycle step | the send record; the locate step is `tip` | `{"ok": false, "refused", "detail"}`; the locate step is `message` |
+| `parse` with no input | reads the fetched inbox refs | exit 2: name files or `--source` |
+| `parse` records | path as given, with `actions` | path relative to the checkout, no `actions`; text line `RE: <re>` |
+| `match` text line | `b=direct, c=broadcast` | `<machine>: direct b; broadcast c; pending -` |
+| `status` of an id on no fetched ref | exit 7 at `tip` | exit 0, `found: false`, with `fetch` and the watcher's `last_watcher_fetch_at` |
 
 ## Exit codes
 
@@ -77,6 +117,10 @@ ai-git-inbox confirm <id>           # as the sender, confirm a take
 | 5 | refused before any write: bad address, unknown machine, unresolved sender, oversize, secret shape, no store for the rung |
 | 6 | an action check refused the send before any write |
 | 7 | a lifecycle verb refused at a named step |
+
+A refusal before any write (exit 5) includes `body-file-unreadable`, `broadcast-needs-reason`,
+`broadcast-reason-unknown`, `broadcast-budget`, `unknown-session` and, for `match`,
+`machine-unresolved`.
 
 ## Further reading
 
