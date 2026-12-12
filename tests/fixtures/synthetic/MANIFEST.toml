@@ -1,0 +1,26 @@
+# Every file here is written by generate.py with the recorded seed.
+
+[[fixture]]
+path = "current.md"
+generator = "generate.py"
+seed = 20261212
+
+[[fixture]]
+path = "headerless.md"
+generator = "generate.py"
+seed = 20261212
+
+[[fixture]]
+path = "legacy-header.md"
+generator = "generate.py"
+seed = 20261212
+
+[[fixture]]
+path = "legacy-prose.md"
+generator = "generate.py"
+seed = 20261212
+
+[[fixture]]
+path = "unknown-key.md"
+generator = "generate.py"
+seed = 20261212

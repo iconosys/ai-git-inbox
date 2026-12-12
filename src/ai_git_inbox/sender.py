@@ -1,0 +1,522 @@
+"""Append files to `<inbox_ref_prefix><machine>` by plumbing and push them as a fast-forward.
+
+`hash-object`, `mktree`, `commit-tree` and `push` only, so the checkout keeps its HEAD, index and
+working tree untouched. No force flag exists on any path. A raced push re-fetches and retries
+within the attempt budget; a push that did not land is checked against the remote tip before it
+is reported unsent, because it may have landed from elsewhere.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import os
+import random
+import re
+import time
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from ai_git_inbox.address import format_addresses
+from ai_git_inbox.config import Layout
+from ai_git_inbox.envelope import (
+    DEFAULT_LAYOUT,
+    EnvelopeError,
+    Message,
+    parse_envelope,
+    receipt_layout,
+    retention_stamp,
+    utcnow,
+)
+from ai_git_inbox.gitrun import GitResult, GitRunner, refusal_reason, run_git
+
+DEFAULT_SEND_LOCK_TIMEOUT_S = 20.0
+DEFAULT_SEND_PUSH_ATTEMPTS = 6
+_SEND_LOCK_POLL_S = 0.05
+_SEND_RETRY_BASE_S = 0.2
+_SEND_RETRY_CAP_S = 4.0
+_TREE_MODE = "040000"
+_BLOB_MODE = "100644"
+
+
+@dataclass(frozen=True)
+class SendOutcome:
+    """The remote's state after a send. `sent` only when the files are on the remote tip."""
+
+    sent: bool
+    id: str
+    path: str
+    ref: str
+    commit: str = ""
+    parent: str = ""
+    recipients: str = ""
+    reason: str = ""
+    dropped: tuple[str, ...] = ()
+    verify: str = ""
+
+    def as_record(self) -> dict[str, Any]:
+        return {
+            "sent": self.sent,
+            "id": self.id,
+            "path": self.path,
+            "ref": self.ref,
+            "commit": self.commit,
+            "parent": self.parent,
+            "recipients": self.recipients,
+            "reason": self.reason,
+            "dropped": list(self.dropped),
+            "verify": self.verify,
+        }
+
+
+class GitFailure(Exception):
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(reason)
+
+
+class _ReadRefContended(GitFailure):
+    """A fetch raced another writer of the shared local read ref."""
+
+
+_PUSH_REJECTION = re.compile(
+    r"^\s*!\s+\[(rejected|remote rejected)\]\s+[^\n]+? -> \S+ \((.*)\)\s*$", re.MULTILINE
+)
+_REF_LOCK_REASON = re.compile(
+    r"(?:cannot lock ref\b|failed to lock\b|reference already exists\b|is at \S+ but expected \S+)"
+)
+_PERMANENT_REFUSAL = re.compile(
+    r"\b(?:permission denied|operation not permitted|protected branch|hook declined)\b",
+    re.IGNORECASE,
+)
+
+
+def retryable_push(result: GitResult, ref: str) -> bool:
+    match = _PUSH_REJECTION.search(result.err)
+    if match is None:
+        return False
+    status, reason = match.groups()
+    if status == "rejected":
+        return reason in {"non-fast-forward", "fetch first"}
+    if reason == "incorrect old value provided":
+        return not _PERMANENT_REFUSAL.search(result.err)
+    if reason == "failed to update ref":
+        prefix = f"remote: error: cannot lock ref '{ref}'"
+        return any(
+            line.startswith(prefix) and not _PERMANENT_REFUSAL.search(line)
+            for line in result.err.splitlines()
+        )
+    return bool(_REF_LOCK_REASON.match(reason) and not _PERMANENT_REFUSAL.search(reason))
+
+
+def _parents(path: str) -> Iterator[str]:
+    while "/" in path:
+        path = path.rpartition("/")[0]
+        yield path
+
+
+def _unchanged_trees(
+    before: Mapping[str, str], after: Mapping[str, str], trees: Mapping[str, str]
+) -> dict[str, str]:
+    """The tip's directories a rebuild of `after` would write byte for byte, keyed by path."""
+    occupied = {parent for path in before for parent in _parents(path)}
+    dirty = {
+        parent
+        for path in before.keys() | after.keys()
+        if before.get(path) != after.get(path)
+        for parent in _parents(path)
+    }
+    for path in trees:
+        if path not in occupied:
+            dirty.add(path)
+            dirty.update(_parents(path))
+    return {path: oid for path, oid in trees.items() if path not in dirty}
+
+
+@dataclass
+class InboxSender:
+    repo: Path
+    machine: str
+    remote: str = "origin"
+    ref_prefix: str = "refs/heads/ai-git-inbox/"
+    read_namespace: str = "refs/ai-git-inbox/"
+    retention_days: int | None = 30
+    layout: Layout = DEFAULT_LAYOUT
+    subject_prefix: str = "ai-git-inbox"
+    trailers: tuple[str, ...] = ()
+    push_attempts: int = DEFAULT_SEND_PUSH_ATTEMPTS
+    lock_timeout_s: float = DEFAULT_SEND_LOCK_TIMEOUT_S
+    git_timeout_s: float | None = None
+    runner: GitRunner = run_git
+    log: Callable[[str], None] = field(default=lambda _message: None)
+    sleep: Callable[[float], None] = time.sleep
+    random: Callable[[], float] = random.random
+
+    @property
+    def ref(self) -> str:
+        return f"{self.ref_prefix}{self.machine}"
+
+    @property
+    def read_ref(self) -> str:
+        return f"{self.read_namespace}{self.machine}"
+
+    def verify_command(self, path: str) -> str:
+        return f"git show {self.remote}/{self.ref.removeprefix('refs/heads/')}:{path}"
+
+    def _git(self, args: list[str], stdin: str | None = None) -> GitResult:
+        return self.runner(args, self.repo, stdin, timeout_s=self.git_timeout_s)
+
+    def _need(self, args: list[str], what: str, stdin: str | None = None) -> str:
+        result = self._git(args, stdin)
+        if result.rc != 0:
+            raise GitFailure(f"{what}-failed ({refusal_reason(result)})")
+        return result.out
+
+    def fetch_tip(self) -> str:
+        """The remote's current tip of this ref ("" when absent), fetched into the read ref."""
+        listed = self._git(["ls-remote", self.remote, self.ref])
+        if listed.rc != 0:
+            raise GitFailure(f"remote-unreachable ({refusal_reason(listed)})")
+        if not listed.out:
+            return ""
+        tip = listed.out.split()[0]
+        fetched = self._git(["fetch", "--quiet", self.remote, f"+{self.ref}:{self.read_ref}"])
+        if fetched.rc != 0:
+            reason = f"fetch-failed ({refusal_reason(fetched)})"
+            contended = (
+                f"cannot lock ref '{self.read_ref}'",
+                f"fetching ref {self.read_ref} failed: reference already exists",
+            )
+            if any(m in fetched.err for m in contended) and not _PERMANENT_REFUSAL.search(
+                fetched.err
+            ):
+                raise _ReadRefContended(reason)
+            raise GitFailure(reason)
+        return tip
+
+    def tip_tree(self, tip: str) -> tuple[dict[str, str], dict[str, str]]:
+        """`(blobs, trees)`: every file's blob and every directory's tree object on `tip`."""
+        if not tip:
+            return {}, {}
+        listing = self._need(["ls-tree", "-r", "-t", "-z", "--full-tree", tip], "ls-tree")
+        blobs: dict[str, str] = {}
+        trees: dict[str, str] = {}
+        for entry in listing.split("\0"):
+            if not entry:
+                continue
+            meta, _, path = entry.partition("\t")
+            mode, kind, oid = meta.split()
+            if kind == "tree" and mode == _TREE_MODE:
+                trees[path] = oid
+            elif kind == "blob" and mode == _BLOB_MODE:
+                blobs[path] = oid
+            else:
+                raise GitFailure(f"unexpected-tree-entry ({mode} {kind} {path})")
+        return blobs, trees
+
+    def _write_tree(
+        self, blobs: Mapping[str, str], reuse: Mapping[str, str], prefix: str = ""
+    ) -> str:
+        """Build the nested tree bottom-up, reusing each untouched directory's tree object."""
+        if prefix in reuse:
+            return reuse[prefix]
+        files: list[tuple[str, str]] = []
+        subdirs: dict[str, dict[str, str]] = {}
+        for path, oid in blobs.items():
+            head, sep, rest = path.partition("/")
+            if sep:
+                subdirs.setdefault(head, {})[rest] = oid
+            else:
+                files.append((head, oid))
+        lines = [f"{_BLOB_MODE} blob {oid}\t{name}" for name, oid in files]
+        lines += [
+            f"{_TREE_MODE} tree "
+            f"{self._write_tree(children, reuse, f'{prefix}/{name}' if prefix else name)}\t{name}"
+            for name, children in subdirs.items()
+        ]
+        return self._need(
+            ["mktree", "-z"], "mktree", "".join(f"{line}\0" for line in sorted(lines))
+        )
+
+    def _relaid(self, blobs: Mapping[str, str]) -> dict[str, str]:
+        relaid = {p: oid for p, oid in blobs.items() if receipt_layout(p, self.layout) == p}
+        for path, oid in blobs.items():
+            relaid.setdefault(receipt_layout(path, self.layout), oid)
+        return relaid
+
+    def _attempt(
+        self,
+        files: Mapping[str, str],
+        *,
+        subject: str,
+        now: dt.datetime,
+        rename: Callable[[str], str] | None,
+        message_id: str | None = None,
+    ) -> tuple[str, str, tuple[str, ...], list[str], GitResult | None]:
+        """One build and push. The push is None when the rebuilt tree equals the tip's."""
+        parent = self.fetch_tip()
+        if message_id and parent and (held := self._id_paths(parent, message_id, files)):
+            return parent, parent, (), held, None
+        blobs, trees = self.tip_tree(parent)
+        before = dict(blobs)
+        blobs = self._relaid(blobs)
+        cutoff = now - dt.timedelta(days=self.retention_days) if self.retention_days else None
+        dropped = tuple(
+            sorted(
+                path
+                for path in blobs
+                if cutoff is not None
+                and (stamp := retention_stamp(path, self.layout)) is not None
+                and stamp < cutoff
+            )
+        )
+        for path in dropped:
+            del blobs[path]
+        written: list[str] = []
+        for path, text in files.items():
+            oid = self._need(["hash-object", "-w", "--stdin"], "hash-object", text)
+            target = path
+            while target in blobs and rename is not None and blobs[target] != oid:
+                target = rename(target)
+            if target in blobs:
+                continue
+            blobs[target] = oid
+            written.append(target)
+        if parent and blobs == before:
+            return parent, parent, (), written, None
+        tree = self._write_tree(blobs, _unchanged_trees(before, blobs, trees))
+        args = ["commit-tree", tree]
+        if parent:
+            args += ["-p", parent]
+        args += ["-m", subject]
+        if self.trailers:
+            args += ["-m", "\n".join(self.trailers)]
+        commit = self._need(args, "commit-tree")
+        pushed = self._git(["push", "--quiet", self.remote, f"{commit}:{self.ref}"])
+        return commit, parent, dropped, written, pushed
+
+    def _id_paths(self, tip: str, message_id: str, files: Mapping[str, str]) -> list[str]:
+        """The paths on `tip`, in the directories of `files`, whose envelope id is `message_id`."""
+        directories = sorted({path.rpartition("/")[0] for path in files})
+        found = self._git(["grep", "-l", "-F", "-e", f"ID: {message_id}", tip, "--", *directories])
+        if found.rc == 1:
+            return []
+        if found.rc != 0:
+            raise GitFailure(f"grep-failed ({refusal_reason(found)})")
+        held = []
+        for line in found.out.splitlines():
+            path = line.removeprefix(f"{tip}:")
+            shown = self._need(["show", f"{tip}:{path}"], "show")
+            try:
+                envelope = parse_envelope(
+                    shown, path=path, source="send", max_bytes=None, layout=self.layout
+                )
+            except EnvelopeError:
+                continue
+            if envelope.id == message_id:
+                held.append(path)
+        return held
+
+    def _landed(
+        self, files: Mapping[str, str], rename: Callable[[str], str] | None, message_id: str | None
+    ) -> tuple[str, tuple[str, ...]]:
+        """The remote commit that already holds every one of `files`, and their paths; else ""."""
+        if not files:
+            return "", ()
+        try:
+            tip = self.fetch_tip()
+            if not tip:
+                return "", ()
+            paths = (self._id_paths(tip, message_id, files) if message_id else []) or (
+                self._blob_paths(tip, files, rename)
+            )
+            if not paths:
+                return "", ()
+            landed = self._need(["log", "-1", "--format=%H", tip, "--", *paths], "log")
+        except GitFailure:
+            return "", ()
+        return landed or tip, tuple(paths)
+
+    def _blob_paths(
+        self, tip: str, files: Mapping[str, str], rename: Callable[[str], str] | None
+    ) -> list[str]:
+        blobs, _ = self.tip_tree(tip)
+        paths: list[str] = []
+        for path, text in files.items():
+            if rename is None:
+                if path not in blobs:
+                    return []
+                paths.append(path)
+                continue
+            oid = self._need(["hash-object", "--stdin"], "hash-object", text)
+            found, candidate = None, path
+            while found is None and candidate in blobs:
+                found = candidate if blobs[candidate] == oid else None
+                candidate = rename(candidate)
+            if found is None:
+                return []
+            paths.append(found)
+        return paths
+
+    @contextmanager
+    def _send_lock(self) -> Iterator[None]:
+        if os.name == "nt":
+            yield
+            return
+        import fcntl
+
+        common_dir = self._need(
+            ["rev-parse", "--path-format=absolute", "--git-common-dir"], "send-lock"
+        )
+        key = hashlib.sha256(f"{self.remote}\0{self.ref}".encode()).hexdigest()
+        lock = Path(common_dir) / f"ai-git-inbox-send-{key}.lock"
+        try:
+            fd = os.open(lock, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        except OSError as exc:
+            raise GitFailure(f"send-lock-failed ({type(exc).__name__})") from exc
+        deadline = time.monotonic() + self.lock_timeout_s
+        try:
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise GitFailure(f"send-lock-timeout on {self.ref}") from None
+                    time.sleep(min(_SEND_LOCK_POLL_S, remaining))
+            yield
+        finally:
+            os.close(fd)
+
+    def _send_locked(
+        self,
+        files: Mapping[str, str],
+        *,
+        subject: str,
+        now: dt.datetime,
+        rename: Callable[[str], str] | None,
+        outcome: Callable[..., SendOutcome],
+        message_id: str | None = None,
+    ) -> SendOutcome:
+        try:
+            with self._send_lock():
+                return self._push_loop(
+                    files,
+                    subject=subject,
+                    now=now,
+                    rename=rename,
+                    outcome=outcome,
+                    message_id=message_id,
+                )
+        except GitFailure as exc:
+            if landed := self._landed_outcome(files, rename, message_id, outcome, exc.reason):
+                return landed
+            self.log(f"send unsent: {exc.reason}")
+            return outcome(sent=False, reason=exc.reason)
+
+    def _landed_outcome(
+        self,
+        files: Mapping[str, str],
+        rename: Callable[[str], str] | None,
+        message_id: str | None,
+        outcome: Callable[..., SendOutcome],
+        reason: str,
+    ) -> SendOutcome | None:
+        landed, paths = self._landed(files, rename, message_id)
+        if not landed:
+            return None
+        self.log(f"send: {reason}, but already on {self.ref} at {landed}")
+        return outcome(sent=True, commit=landed, written=paths)
+
+    def _push_loop(
+        self,
+        files: Mapping[str, str],
+        *,
+        subject: str,
+        now: dt.datetime,
+        rename: Callable[[str], str] | None,
+        outcome: Callable[..., SendOutcome],
+        message_id: str | None = None,
+    ) -> SendOutcome:
+        def unpushed(reason: str, **extra: Any) -> SendOutcome:
+            if landed := self._landed_outcome(files, rename, message_id, outcome, reason):
+                return landed
+            self.log(f"send unsent: {reason}")
+            return outcome(sent=False, reason=reason, **extra)
+
+        delay = _SEND_RETRY_BASE_S
+        attempts = max(1, self.push_attempts)
+        for attempt in range(1, attempts + 1):
+            try:
+                commit, parent, dropped, written, pushed = self._attempt(
+                    files, subject=subject, now=now, rename=rename, message_id=message_id
+                )
+            except _ReadRefContended as exc:
+                if attempt == attempts:
+                    raise
+                reason = exc.reason
+            else:
+                if pushed is None or pushed.rc == 0:
+                    self._git(["update-ref", self.read_ref, commit])
+                    return outcome(
+                        sent=True,
+                        commit=commit,
+                        parent=parent,
+                        dropped=dropped,
+                        written=tuple(written),
+                    )
+                reason = refusal_reason(pushed)
+                if not retryable_push(pushed, self.ref):
+                    return unpushed(f"push-failed ({reason})", commit=commit, parent=parent)
+                if attempt == attempts:
+                    return unpushed(
+                        f"push-rejected-non-fast-forward after {attempts} attempts on "
+                        f"{self.ref} ({reason})",
+                        commit=commit,
+                        parent=parent,
+                    )
+            self.log(f"send: {self.ref} moved under us (attempt {attempt}); re-fetching ({reason})")
+            self.sleep(delay * (1 + self.random()))
+            delay = min(delay * 2, _SEND_RETRY_CAP_S)
+        raise AssertionError("send needs at least one attempt")
+
+    def send(self, message: Message, *, now: dt.datetime | None = None) -> SendOutcome:
+        """Commit and push one message; each path collision appends the id's suffix again."""
+        recipients = format_addresses(message.envelope.to)
+        suffix = message.envelope.id.rsplit("-", 1)[-1]
+
+        def outcome(*, written: tuple[str, ...] = (), **fields: Any) -> SendOutcome:
+            path = written[0] if written else message.path
+            return SendOutcome(
+                id=message.envelope.id,
+                path=path,
+                ref=self.ref,
+                recipients=recipients,
+                verify=self.verify_command(path) if fields.get("sent") else "",
+                **fields,
+            )
+
+        return self._send_locked(
+            {message.path: message.text},
+            subject=f"{self.subject_prefix}: {message.envelope.id}",
+            now=now or utcnow(),
+            rename=lambda path: path.removesuffix(".md") + f"-{suffix}.md",
+            outcome=outcome,
+            message_id=message.envelope.id,
+        )
+
+    def commit_files(
+        self, files: Mapping[str, str], *, subject: str, now: dt.datetime | None = None
+    ) -> SendOutcome:
+        """Add `files` to the tip; a path already there keeps its blob (first write wins)."""
+
+        def outcome(*, written: tuple[str, ...] = (), **fields: Any) -> SendOutcome:
+            return SendOutcome(id=subject, path=",".join(written), ref=self.ref, **fields)
+
+        return self._send_locked(
+            files, subject=subject, now=now or utcnow(), rename=None, outcome=outcome
+        )

@@ -1,0 +1,38 @@
+# Every tracked path matches exactly one entry. Classes: package-source, build-release-metadata,
+# documentation, empty-template, synthetic-fixture. tests/test_public_tree_clean.py enforces it.
+
+[[entry]]
+path = "src/ai_git_inbox/**"
+class = "package-source"
+
+[[entry]]
+path = "tests/*.py"
+class = "package-source"
+
+[[entry]]
+path = "tests/fixtures/synthetic/**"
+class = "synthetic-fixture"
+
+[[entry]]
+path = "pyproject.toml"
+class = "build-release-metadata"
+
+[[entry]]
+path = "uv.lock"
+class = "build-release-metadata"
+
+[[entry]]
+path = ".gitignore"
+class = "build-release-metadata"
+
+[[entry]]
+path = "LICENSE"
+class = "build-release-metadata"
+
+[[entry]]
+path = "PUBLIC_TREE_MANIFEST.toml"
+class = "build-release-metadata"
+
+[[entry]]
+path = "README.md"
+class = "documentation"

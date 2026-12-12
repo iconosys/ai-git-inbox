@@ -1,0 +1,148 @@
+"""The resolved inbox config: neutral package defaults, one TOML file, then env overrides.
+
+A consumer that keeps its own names (refs, directories, state paths) pins them here, so no
+message, receipt or ledger it already has moves. A wrongly typed or non-positive value falls back
+to its default rather than raising, so one bad key never stops a watcher.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import os
+import tomllib
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from platformdirs import user_state_dir
+
+CONFIG_ENV = "AI_GIT_INBOX_CONFIG"
+ENV_PREFIX = "AI_GIT_INBOX_"
+DEFAULT_CONFIG_NAME = "ai-git-inbox.toml"
+POLL_FLOOR_S = 15
+
+
+@dataclass(frozen=True)
+class Layout:
+    """Where messages and receipts live inside an inbox ref's tree."""
+
+    inbox_dir: str = ".ai-git-inbox"
+    broadcast_dir: str = "_broadcast"
+    receipts_dir: str = "_receipts"
+    heartbeat_dir: str = "_heartbeat"
+    undated_dir: str = "undated"
+
+    @property
+    def inbox_parts(self) -> tuple[str, ...]:
+        return tuple(self.inbox_dir.split("/"))
+
+    @property
+    def receipts_root(self) -> str:
+        return f"{self.inbox_dir}/{self.receipts_dir}"
+
+    @property
+    def non_message_dirs(self) -> frozenset[str]:
+        return frozenset({self.heartbeat_dir, self.receipts_dir})
+
+
+@dataclass(frozen=True)
+class Config:
+    host: str = ""
+    remote: str = "origin"
+    inbox_ref_prefix: str = "refs/heads/ai-git-inbox/"
+    read_namespace: str = "refs/ai-git-inbox/"
+    inbox_dir: str = ".ai-git-inbox"
+    broadcast_dir: str = "_broadcast"
+    receipts_dir: str = "_receipts"
+    state_dir: str = ""
+    people_file: str = "people.toml"
+    poll_interval_s: int = 60
+    max_bytes: int = 4096
+    retention_days: int = 30
+    pending_ttl_s: int = 604800
+    send_git_timeout_s: int = 120
+    send_lock_timeout_s: int = 20
+    send_push_attempts: int = 6
+    put_timeout_s: int = 300
+    receipts: bool = True
+    delivery: tuple[str, ...] = ("hook",)
+    allow_senders: tuple[str, ...] = ("*",)
+    machines: tuple[str, ...] = ()
+    commit_subject_prefix: str = "ai-git-inbox"
+    commit_trailers: tuple[str, ...] = ()
+    domain: str = "unclassified"
+
+    @property
+    def layout(self) -> Layout:
+        return Layout(
+            inbox_dir=self.inbox_dir,
+            broadcast_dir=self.broadcast_dir,
+            receipts_dir=self.receipts_dir,
+        )
+
+    @property
+    def state_path(self) -> Path:
+        return Path(self.state_dir) if self.state_dir else Path(user_state_dir("ai-git-inbox"))
+
+    @property
+    def poll_s(self) -> int:
+        return max(self.poll_interval_s, POLL_FLOOR_S)
+
+
+DEFAULTS = Config()
+_FIELDS = {f.name: f for f in dataclasses.fields(Config)}
+
+
+def _coerce(name: str, value: Any) -> Any:
+    """`value` typed like the default of `name`, else the default."""
+    default = getattr(DEFAULTS, name)
+    if isinstance(default, bool):
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str) and value.lower() in ("1", "true", "yes", "0", "false", "no"):
+            return value.lower() in ("1", "true", "yes")
+        return default
+    if isinstance(default, int):
+        if isinstance(value, str) and value.strip().lstrip("-").isdigit():
+            value = int(value)
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return value
+        return default
+    if isinstance(default, tuple):
+        if isinstance(value, str):
+            value = [item.strip() for item in value.split(",") if item.strip()]
+        if isinstance(value, list) and all(isinstance(item, str) for item in value):
+            return tuple(value)
+        return default
+    return value if isinstance(value, str) else default
+
+
+def config_path(repo: Path, env: Mapping[str, str]) -> Path:
+    explicit = env.get(CONFIG_ENV)
+    return Path(explicit) if explicit else repo / DEFAULT_CONFIG_NAME
+
+
+def load(repo: Path, *, env: Mapping[str, str] | None = None, path: Path | None = None) -> Config:
+    """The config for `repo`: defaults, the TOML file (absent is fine), then env overrides."""
+    env = os.environ if env is None else env
+    source = path or config_path(repo, env)
+    raw: dict[str, Any] = {}
+    try:
+        raw = tomllib.loads(source.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raw = {}
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise ConfigError(f"{source}: {exc}") from exc
+    values: dict[str, Any] = {}
+    for name in _FIELDS:
+        if name in raw:
+            values[name] = _coerce(name, raw[name])
+        env_value = env.get(f"{ENV_PREFIX}{name.upper()}")
+        if env_value is not None:
+            values[name] = _coerce(name, env_value)
+    return dataclasses.replace(DEFAULTS, **values)
+
+
+class ConfigError(ValueError):
+    """The config file exists but cannot be read or parsed. Names the file."""
