@@ -64,6 +64,7 @@ class Config:
     send_git_timeout_s: int = 120
     send_lock_timeout_s: int = 20
     send_push_attempts: int = 6
+    send_lock_name: str = "ai-git-inbox-send"
     put_timeout_s: int = 300
     receipts: bool = True
     delivery: tuple[str, ...] = ("hook",)

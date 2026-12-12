@@ -135,6 +135,115 @@ def test_given_an_unreachable_remote_when_sent_then_it_is_unsent_naming_the_reas
     assert not outcome.sent and outcome.reason.startswith("remote-unreachable")
 
 
+def _recording(calls: list, inner=run_git):
+    def runner(args, repo, stdin=None, **kwargs):
+        calls.append((args[0], kwargs))
+        return inner(args, repo, stdin, **kwargs)
+
+    return runner
+
+
+def test_given_a_refusing_hook_when_sent_then_it_is_unsent_with_its_reason_before_any_git_call(
+    clone_a, remote
+):
+    calls, logged, seen = [], [], []
+
+    def refuse(text):
+        seen.append(text)
+        return "private-record"
+
+    outcome = _sender(clone_a, runner=_recording(calls), refuse=refuse, log=logged.append).send(
+        _message(body="secret plan")
+    )
+    assert not outcome.sent and outcome.reason == "private-record"
+    assert calls == [] and "secret plan" in seen[0]
+    assert logged == ["send unsent: private-record"]
+    assert git(remote, "for-each-ref", REF) == ""
+
+
+def test_given_a_hook_that_passes_when_sent_then_the_message_lands(clone_a, remote):
+    outcome = _sender(clone_a, refuse=lambda _text: None).send(_message())
+    assert outcome.sent and git(remote, "rev-parse", REF) == outcome.commit
+
+
+def _hold_lock(repo: Path, name: str):
+    import fcntl
+    import os
+
+    key = hashlib.sha256(f"origin\0{REF}".encode()).hexdigest()
+    fd = os.open(repo / ".git" / f"{name}-{key}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return fd
+
+
+def test_given_the_named_lock_held_past_the_wait_bound_when_sent_then_it_is_refused_unsent(
+    clone_a, remote
+):
+    import os
+
+    fd = _hold_lock(clone_a, "example-send")
+    try:
+        held = _sender(clone_a, lock_name="example-send", lock_timeout_s=0.1).send(_message())
+        other = _sender(clone_a).send(_message(body="other"))
+    finally:
+        os.close(fd)
+    assert not held.sent and held.reason == f"send-lock-timeout on {REF}"
+    assert other.sent
+
+
+def test_given_a_config_lock_name_when_the_store_builds_its_sender_then_it_locks_that_name(
+    tmp_path, clone_a
+):
+    from ai_git_inbox.config import Config
+    from ai_git_inbox.store import GitStore
+
+    assert GitStore(repo=clone_a, config=Config(host="h")).sender.lock_name == "ai-git-inbox-send"
+    store = GitStore(repo=clone_a, config=Config(host="h", send_lock_name="example-send"))
+    assert store.sender.lock_name == "example-send"
+
+
+def test_given_a_budget_reader_when_two_sends_run_then_each_reads_its_own_bounds(clone_a, remote):
+    import os
+
+    from ai_git_inbox.sender import SendBudget
+
+    def rejecting(args, repo, stdin=None, **kwargs):
+        return REJECTED if args[0] == "push" else run_git(args, repo, stdin, **kwargs)
+
+    budgets = iter([SendBudget(push_attempts=1), SendBudget(push_attempts=2, lock_timeout_s=0.1)])
+    sender = _sender(clone_a, runner=rejecting, push_attempts=6, budget=lambda: next(budgets))
+    first = sender.send(_message())
+    fd = _hold_lock(clone_a, "ai-git-inbox-send")
+    try:
+        second = sender.send(_message(body="second"))
+    finally:
+        os.close(fd)
+    assert first.reason.startswith(f"push-rejected-non-fast-forward after 1 attempts on {REF}")
+    assert second.reason == f"send-lock-timeout on {REF}"
+
+
+def test_given_a_push_observer_when_sent_then_the_push_runs_inside_it(clone_a, remote):
+    from contextlib import contextmanager
+
+    events = []
+
+    @contextmanager
+    def observer(sender, files, commit, parent):
+        events.append(("enter", tuple(files), commit, parent))
+        yield
+        events.append(("exit",))
+
+    def runner(args, repo, stdin=None, **kwargs):
+        if args[0] == "push":
+            events.append(("push",))
+        return run_git(args, repo, stdin, **kwargs)
+
+    message = _message()
+    outcome = _sender(clone_a, runner=runner, push_observer=observer).send(message)
+    assert outcome.sent
+    assert events == [("enter", (message.path,), outcome.commit, ""), ("push",), ("exit",)]
+
+
 def test_given_a_rival_lands_the_files_during_a_rejection_when_retried_then_it_names_its_commit(
     clone_a, clone_b, remote
 ):
@@ -157,6 +266,19 @@ def test_given_a_rival_lands_the_files_during_a_rejection_when_retried_then_it_n
     assert any(line.startswith("send: ") and "but already on" in line for line in logged)
 
 
+def test_given_no_git_timeout_when_sent_then_an_injected_runner_gets_no_timeout_keyword(clone_a):
+    def plain(args, repo, stdin=None):
+        return run_git(args, repo, stdin)
+
+    assert _sender(clone_a, runner=plain).send(_message()).sent
+
+
+def test_given_a_git_timeout_when_sent_then_every_call_carries_it(clone_a):
+    calls = []
+    assert _sender(clone_a, runner=_recording(calls), git_timeout_s=7.0).send(_message()).sent
+    assert calls and all(kwargs == {"timeout_s": 7.0} for _verb, kwargs in calls)
+
+
 def test_given_zero_retention_days_when_a_send_runs_then_every_dated_file_before_now_is_dropped(
     clone_a, remote
 ):
@@ -164,3 +286,38 @@ def test_given_zero_retention_days_when_a_send_runs_then_every_dated_file_before
     _sender(clone_a).send(old, now=NOW - dt.timedelta(days=1))
     outcome = _sender(clone_a, retention_days=0).send(_message(), now=NOW)
     assert outcome.dropped == (old.path,)
+
+
+def test_given_an_oversize_copy_with_the_id_when_a_capped_sender_resends_then_it_is_not_held(
+    clone_a, remote
+):
+    big = _message(body="x" * 50, message_id="fixed-1", max_bytes=100)
+    assert _sender(clone_a).send(big).sent
+    again = _message(message_id="fixed-1", now=NOW + dt.timedelta(minutes=5))
+    uncapped = _sender(clone_a).send(again)
+    capped = _sender(clone_a, max_bytes=10).send(again)
+    assert uncapped.path == big.path
+    assert capped.sent and capped.path == again.path != big.path
+    assert len(git(remote, "ls-tree", "-r", "--name-only", REF).splitlines()) == 2
+
+
+def test_given_a_landed_message_when_its_envelope_is_read_then_it_carries_the_landed_headers(
+    tmp_path, clone_a
+):
+    message = _message(firstmate_lease="epoch-7")
+    sender = _sender(clone_a)
+    assert sender.landed_envelope(message.path) is None
+    assert sender.send(message).sent
+    landed = sender.landed_envelope(message.path)
+    assert landed is not None and landed.id == message.envelope.id
+    assert landed.firstmate_lease == "epoch-7"
+    assert sender.landed_envelope(".ai-git-inbox/example-beta/missing.md") is None
+    git(clone_a, "remote", "set-url", "origin", str(tmp_path / "missing.git"))
+    assert sender.landed_envelope(message.path) is None
+
+
+def test_given_a_log_prefix_when_a_send_fails_then_every_line_starts_with_it(tmp_path, clone_a):
+    git(clone_a, "remote", "set-url", "origin", str(tmp_path / "missing.git"))
+    logged = []
+    _sender(clone_a, log=logged.append, log_prefix="example-inbox send").send(_message())
+    assert logged and logged[0].startswith("example-inbox send unsent: remote-unreachable")
