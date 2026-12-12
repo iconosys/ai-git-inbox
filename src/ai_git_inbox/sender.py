@@ -263,7 +263,11 @@ class InboxSender:
         blobs, trees = self.tip_tree(parent)
         before = dict(blobs)
         blobs = self._relaid(blobs)
-        cutoff = now - dt.timedelta(days=self.retention_days) if self.retention_days else None
+        cutoff = (
+            now - dt.timedelta(days=self.retention_days)
+            if self.retention_days is not None
+            else None
+        )
         dropped = tuple(
             sorted(
                 path
@@ -442,14 +446,18 @@ class InboxSender:
         outcome: Callable[..., SendOutcome],
         message_id: str | None = None,
     ) -> SendOutcome:
+        def already_landed(reason: str) -> SendOutcome | None:
+            return self._landed_outcome(files, rename, message_id, outcome, reason)
+
         def unpushed(reason: str, **extra: Any) -> SendOutcome:
-            if landed := self._landed_outcome(files, rename, message_id, outcome, reason):
+            if landed := already_landed(reason):
                 return landed
             self.log(f"send unsent: {reason}")
             return outcome(sent=False, reason=reason, **extra)
 
         delay = _SEND_RETRY_BASE_S
         attempts = max(1, self.push_attempts)
+        previous_rejection = ""
         for attempt in range(1, attempts + 1):
             try:
                 commit, parent, dropped, written, pushed = self._attempt(
@@ -462,6 +470,13 @@ class InboxSender:
             else:
                 if pushed is None or pushed.rc == 0:
                     self._git(["update-ref", self.read_ref, commit])
+                    # Nothing to push after a rejection: a rival may have landed these files.
+                    if (
+                        pushed is None
+                        and previous_rejection
+                        and (landed := already_landed(previous_rejection))
+                    ):
+                        return landed
                     return outcome(
                         sent=True,
                         commit=commit,
@@ -479,6 +494,7 @@ class InboxSender:
                         commit=commit,
                         parent=parent,
                     )
+                previous_rejection = reason
             self.log(f"send: {self.ref} moved under us (attempt {attempt}); re-fetching ({reason})")
             self.sleep(delay * (1 + self.random()))
             delay = min(delay * 2, _SEND_RETRY_CAP_S)

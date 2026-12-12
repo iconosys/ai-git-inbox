@@ -133,3 +133,34 @@ def test_given_an_unreachable_remote_when_sent_then_it_is_unsent_naming_the_reas
     git(clone_a, "remote", "set-url", "origin", str(tmp_path / "missing.git"))
     outcome = _sender(clone_a).send(_message())
     assert not outcome.sent and outcome.reason.startswith("remote-unreachable")
+
+
+def test_given_a_rival_lands_the_files_during_a_rejection_when_retried_then_it_names_its_commit(
+    clone_a, clone_b, remote
+):
+    path = ".ai-git-inbox/_receipts/2026-01-02/m/example-alpha@example-host-a.read.json"
+    raced, logged = {"done": False}, []
+
+    def racing(args, repo, stdin=None, **kwargs):
+        if args[0] == "push" and not raced["done"]:
+            raced["done"] = True
+            assert _sender(clone_b).commit_files({path: "{}\n"}, subject="rival").sent
+            assert _sender(clone_b).send(_message(body="after")).sent
+        return run_git(args, repo, stdin, **kwargs)
+
+    outcome = _sender(clone_a, runner=racing, log=logged.append).commit_files(
+        {path: "{}\n"}, subject="mine"
+    )
+    landed = git(remote, "log", "-1", "--format=%H", REF, "--", path)
+    assert outcome.sent and outcome.path == path
+    assert outcome.commit == landed != git(remote, "rev-parse", REF)
+    assert any(line.startswith("send: ") and "but already on" in line for line in logged)
+
+
+def test_given_zero_retention_days_when_a_send_runs_then_every_dated_file_before_now_is_dropped(
+    clone_a, remote
+):
+    old = _message(body="old", now=NOW - dt.timedelta(days=1))
+    _sender(clone_a).send(old, now=NOW - dt.timedelta(days=1))
+    outcome = _sender(clone_a, retention_days=0).send(_message(), now=NOW)
+    assert outcome.dropped == (old.path,)
