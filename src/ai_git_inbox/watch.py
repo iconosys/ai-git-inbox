@@ -19,11 +19,13 @@ raises :class:`LedgerUnreadable`, because a partial fold would deliver everythin
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import hashlib
 import json
 import os
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -68,6 +70,7 @@ PENDING_CLOCK_SENT = "sent"
 OVERSIZE_DELIVER = "deliver"
 LedgerUnreadable = SpoolUnreadable
 _SENT_FORMATS = (SENT_FORMAT, "%Y-%m-%dT%H:%MZ", "%Y-%m-%dT%H:%M:%SZ")
+_ledger_holds = threading.local()
 
 
 @dataclass
@@ -109,8 +112,20 @@ class Ledger:
     def spool(self) -> Spool:
         return Spool(self.path)
 
-    def locked(self, wait_s: float | None = None):
-        return self.spool.locked(wait_s)
+    @contextlib.contextmanager
+    def locked(self, wait_s: float | None = None) -> Iterator[None]:
+        """The ledger's flock; re-entrant on this thread, so an append inside a hold reuses it."""
+        key = str(self.path.resolve())
+        held = getattr(_ledger_holds, "paths", frozenset())
+        if key in held:
+            yield
+            return
+        with self.spool.locked(wait_s):
+            _ledger_holds.paths = held | {key}
+            try:
+                yield
+            finally:
+                _ledger_holds.paths = held
 
     def records(self) -> list[dict[str, Any]]:
         """Every record; raises :class:`LedgerUnreadable` for any bad line but a torn tail."""
@@ -128,7 +143,9 @@ class Ledger:
         return view
 
     def append(self, records: list[dict[str, Any]]) -> None:
-        self.spool.append(records)
+        """Under the lock, so a compaction's rewrite never drops a record appended meanwhile."""
+        with self.locked():
+            self.spool.append(records)
 
     def compact(self, *, above: int, keep: int, retention_days: int, now: dt.datetime) -> bool:
         """Past `above` records keep the newest `keep`, every record newer than

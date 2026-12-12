@@ -386,3 +386,43 @@ def test_given_a_tree_path_when_classified_then_only_inbox_message_files_are_mes
     path, message
 ):
     assert is_message_path(path) is message
+
+
+def test_given_another_holder_of_the_ledger_lock_when_appending_then_it_waits_for_the_release(
+    tmp_path,
+):
+    import fcntl
+    import os
+    import threading
+    import time
+
+    path = tmp_path / DELIVERED
+    lock = os.open(f"{path}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    released = []
+
+    def release():
+        time.sleep(0.3)
+        released.append(time.monotonic())
+        os.close(lock)
+
+    threading.Thread(target=release).start()
+    Ledger(path).append([{"id": "m-1", "outcome": "written"}])
+    assert released and time.monotonic() >= released[0]
+    assert Ledger(path).read().done_ids == {"m-1"}
+
+
+def test_given_the_ledger_lock_held_past_the_wait_when_locking_then_it_refuses(tmp_path):
+    import fcntl
+    import os
+
+    from ai_git_inbox.journal import LockBusy
+
+    path = tmp_path / DELIVERED
+    lock = os.open(f"{path}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    try:
+        with pytest.raises(LockBusy, match="is held"), Ledger(path).locked(wait_s=0.1):
+            pass
+    finally:
+        os.close(lock)
