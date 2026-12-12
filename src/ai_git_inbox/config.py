@@ -72,6 +72,15 @@ class Config:
     commit_subject_prefix: str = "ai-git-inbox"
     commit_trailers: tuple[str, ...] = ()
     domain: str = "unclassified"
+    #: The CLI's output: `ai-git-inbox`, or `git-inbox` for the records, lines and program name of
+    #: the CLI this package was extracted from (see docs/user-guide.md § Output dialects).
+    cli_dialect: str = "ai-git-inbox"
+    #: A wildcard send needs `--broadcast-reason`, one of these; empty means no reason is asked.
+    broadcast_reasons: tuple[str, ...] = ()
+    broadcast_exempt_re_prefixes: tuple[str, ...] = ()
+    broadcast_exempt_senders: tuple[str, ...] = ()
+    broadcast_window_s: int = 86400
+    broadcast_max_per_window: int = 4
     #: `[adapters]`: port name -> `module:factory`, each factory called with this config.
     adapters: tuple[tuple[str, str], ...] = ()
 

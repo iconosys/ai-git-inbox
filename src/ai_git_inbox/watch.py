@@ -317,9 +317,11 @@ class Watcher:
 
     def _write_status(self, report: PollReport) -> None:
         self.state_dir.mkdir(parents=True, exist_ok=True)
+        at = iso(self.now())
         status = {
             "remote": report.remote,
-            "at": iso(self.now()),
+            "at": at,
+            "last_fetch_at": at if report.remote == "ok" else last_fetch_at(self.state_dir),
             "host": self.host,
             "delivered": len(report.delivered),
             "resent": report.resent,
@@ -330,6 +332,15 @@ class Watcher:
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(status, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         os.replace(tmp, path)
+
+
+def last_fetch_at(state_dir: Path) -> str:
+    """When this host's watcher last fetched the remote, from its status file; "" if unknown."""
+    try:
+        status = json.loads((state_dir / STATUS_NAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    return str(status.get("last_fetch_at") or "") if isinstance(status, dict) else ""
 
 
 def _parse_at(value: str | None) -> dt.datetime | None:

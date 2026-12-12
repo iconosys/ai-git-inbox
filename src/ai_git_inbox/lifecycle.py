@@ -1,4 +1,5 @@
-"""The read, take and confirm flow, and the status and inbox views, over any `MessageStore`.
+"""The read, take, settle and confirm flow, and the status and inbox views, over any
+`MessageStore`.
 
 Each verb checks every step before it writes: a refusal raises :class:`StepRefused` naming the
 step, and no receipt is written for it, except `confirm`, which records `confirm-refused` when
@@ -12,6 +13,7 @@ from typing import Any
 
 from ai_git_inbox import state as rs
 from ai_git_inbox.address import WILDCARD, Address
+from ai_git_inbox.envelope import Action, Envelope, EnvelopeError, parse_action
 from ai_git_inbox.ports import MessageStore, NotFound, PortMissing, Ports, StoredMessage
 from ai_git_inbox.store import addressed_to
 
@@ -21,6 +23,8 @@ STEP_READ = "read"
 STEP_SENDER = "sender"
 STEP_RECEIPT = "receipt"
 STEP_ACTION_PROVIDER = "action-provider"
+STEP_ACTIONS = "actions"
+STEP_ARGS = "args"
 
 
 class StepRefused(Exception):
@@ -35,9 +39,21 @@ class Row:
     recipient: str
     state: str
     events: dict[str, str] = field(default_factory=dict)
+    locations: dict[str, str] = field(default_factory=dict)
 
     def as_record(self) -> dict[str, Any]:
         return {"recipient": self.recipient, "state": self.state, "events": self.events}
+
+
+@dataclass(frozen=True)
+class StatusView:
+    """One message's recipients, folded from its receipts; `stored` is None when no fetched
+    ref carries the message, and its receipts are still folded."""
+
+    message_id: str
+    stored: StoredMessage | None
+    rows: list[Row]
+    foreign: list[rs.Found]
 
 
 def _locate(store: MessageStore, message_id: str) -> StoredMessage:
@@ -81,7 +97,26 @@ def mark_read(store: MessageStore, message_id: str, me: Address) -> tuple[Stored
     return stored, _write(store, message_id, str(me), rs.EVENT_READ, {"via": "read"})
 
 
-def take(store: MessageStore, message_id: str, me: Address, ports: Ports) -> str:
+def select_actions(envelope: Envelope, requested: tuple[str, ...]) -> tuple[Action, ...]:
+    """The message's actions named by `requested` (`ID@REPO` each), or all of them."""
+    if not requested:
+        return envelope.actions
+    chosen = []
+    for entry in requested:
+        try:
+            action = parse_action(entry)
+        except EnvelopeError as exc:
+            raise StepRefused(STEP_ACTIONS, str(exc)) from exc
+        if action not in envelope.actions:
+            raise StepRefused(STEP_ACTIONS, f"{action} is not one of this message's actions")
+        chosen.append(action)
+    return tuple(chosen)
+
+
+def _read_target(
+    store: MessageStore, message_id: str, me: Address, event: str
+) -> tuple[StoredMessage, rs.RecipientView]:
+    """The message and `me`'s view of it, once `me` may `event` (take or settle) it."""
     stored = _locate(store, message_id)
     envelope = stored.envelope
     if not addressed_to(envelope.to, me):
@@ -91,27 +126,73 @@ def take(store: MessageStore, message_id: str, me: Address, ports: Ports) -> str
         raise StepRefused(STEP_READ, f"{me} has no read receipt for {message_id}")
     if not envelope.actions:
         raise StepRefused(rs.REFUSED_NO_ACTIONS, f"{message_id} carries no ACTIONS")
-    step = rs.step(view.state, rs.TAKE, has_actions=True, checks_pass=True)
+    step = rs.step(view.state, event, has_actions=True, checks_pass=True)
     if not step.ok:
         raise StepRefused(step.refused)
+    return stored, view
+
+
+def _provider(ports: Ports) -> Any:
     try:
-        provider = ports.need("actions")
+        return ports.need("actions")
     except PortMissing as exc:
         raise StepRefused(STEP_ACTION_PROVIDER, str(exc)) from exc
-    for action in envelope.actions:
-        failed = provider.take(action, str(me))
+
+
+def take(
+    store: MessageStore,
+    message_id: str,
+    me: Address,
+    ports: Ports,
+    *,
+    only: tuple[str, ...] = (),
+    keep_status: bool = False,
+) -> str:
+    """Take the message's actions (or the ones `only` names); the taken receipt's location."""
+    stored, _view = _read_target(store, message_id, me, rs.TAKE)
+    envelope = stored.envelope
+    actions = select_actions(envelope, only)
+    provider = _provider(ports)
+    for action in actions:
+        failed = provider.take(action, str(me), keep_status=keep_status)
         if failed:
             raise StepRefused(failed, str(action))
     evidence = ports.evidence
     if evidence is not None and (failed := evidence.prove(envelope, str(me))):
         raise StepRefused(failed)
-    return _write(
-        store,
-        message_id,
-        str(me),
-        rs.EVENT_TAKEN,
-        {"actions": [str(action) for action in envelope.actions]},
-    )
+    record: dict[str, Any] = {"actions": [str(action) for action in actions]}
+    if keep_status:
+        record["keep_status"] = True
+    return _write(store, message_id, str(me), rs.EVENT_TAKEN, record)
+
+
+def settle(
+    store: MessageStore,
+    message_id: str,
+    me: Address,
+    ports: Ports,
+    *,
+    only: tuple[str, ...] = (),
+    left_unassigned: str | None = None,
+) -> str:
+    """Return a read message whose actions need nothing from `me`; the settled receipt's location.
+
+    The provider reads each action and writes nothing; one it cannot settle refuses the whole
+    settle, so no receipt is written.
+    """
+    reason = left_unassigned.strip() if left_unassigned is not None else None
+    if left_unassigned is not None and not reason:
+        raise StepRefused(STEP_ARGS, "--left-unassigned requires a non-empty reason")
+    stored, _view = _read_target(store, message_id, me, rs.SETTLE)
+    actions = select_actions(stored.envelope, only)
+    provider = _provider(ports)
+    entries = []
+    for action in actions:
+        found = provider.settle(action, str(me), left_unassigned=reason)
+        if found.failure:
+            raise StepRefused(found.failure, found.detail or str(action))
+        entries.append({**found.facts, "action": str(action), "settled": found.settled})
+    return _write(store, message_id, str(me), rs.EVENT_SETTLED, {"actions": entries})
 
 
 @dataclass(frozen=True)
@@ -133,10 +214,7 @@ def confirm(
     takers = [v.recipient for v in folded.rung(rs.RUNG_GIT_INBOX).values() if v.state == rs.TAKEN]
     if not takers:
         raise StepRefused(rs.REFUSED_NOT_TAKEN, f"no recipient has taken {message_id}")
-    try:
-        provider = ports.need("actions")
-    except PortMissing as exc:
-        raise StepRefused(STEP_ACTION_PROVIDER, str(exc)) from exc
+    provider = _provider(ports)
     outcomes = []
     for taker in takers:
         disagreement = ""
@@ -151,17 +229,37 @@ def confirm(
     return outcomes
 
 
-def status(store: MessageStore, message_id: str) -> tuple[StoredMessage, list[Row]]:
-    stored = _locate(store, message_id)
-    named = [str(a) for a in stored.envelope.to if WILDCARD not in (a.slug, a.machine)]
+def status_view(store: MessageStore, message_id: str) -> StatusView:
+    """Every recipient's row: the named addressees in `TO:` order, then the others by name."""
+    try:
+        stored: StoredMessage | None = store.get(message_id)
+    except NotFound:
+        stored = None
+    to = stored.envelope.to if stored is not None else ()
+    named = [str(a) for a in to if WILDCARD not in (a.slug, a.machine)]
     folded = rs.fold(
-        store.receipts(message_id), addressed=named, sender_machine=_sender_machine(stored)
+        store.receipts(message_id),
+        addressed=named,
+        sender_machine=_sender_machine(stored) if stored is not None else None,
     )
+    views = folded.rung(rs.RUNG_GIT_INBOX)
     rows = [
-        Row(recipient=view.recipient, state=view.label, events=dict(view.events))
-        for view in folded.rung(rs.RUNG_GIT_INBOX).values()
+        Row(
+            recipient=recipient,
+            state=views[recipient].label,
+            events=dict(views[recipient].events),
+            locations=dict(views[recipient].locations),
+        )
+        for recipient in named + sorted(set(views) - set(named))
     ]
-    return stored, sorted(rows, key=lambda r: r.recipient)
+    return StatusView(message_id=message_id, stored=stored, rows=rows, foreign=folded.foreign)
+
+
+def status(store: MessageStore, message_id: str) -> tuple[StoredMessage, list[Row]]:
+    view = status_view(store, message_id)
+    if view.stored is None:
+        raise StepRefused(STEP_TIP, f"{message_id} is on no fetched inbox ref")
+    return view.stored, sorted(view.rows, key=lambda r: r.recipient)
 
 
 def inbox(store: MessageStore, me: Address) -> list[tuple[StoredMessage, str]]:
