@@ -1,0 +1,10 @@
+# The people registry a repository keeps as people.toml (typed recipients use it). Ids are
+# {first}-{last}; aliases are derived, plus any custom ones listed here.
+
+[[person]]
+id = "example-jane-doe"
+aliases = ["example-jd"]
+hosts = ["example-laptop"]
+
+[group.example-team]
+members = ["example-jane-doe"]

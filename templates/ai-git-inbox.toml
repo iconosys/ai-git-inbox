@@ -1,0 +1,24 @@
+# ai-git-inbox config: copy to the repository root as ai-git-inbox.toml. Every key is optional
+# and every key can be overridden by an AI_GIT_INBOX_<KEY> environment variable.
+
+host = "example-host"               # this machine's id; AI_GIT_INBOX_HOST overrides it per machine
+remote = "origin"
+machines = ["example-host", "example-other-host"]   # hosts `send --to` accepts
+inbox_ref_prefix = "refs/heads/ai-git-inbox/"
+read_namespace = "refs/ai-git-inbox/"
+inbox_dir = ".ai-git-inbox"
+# state_dir = ""                    # default: the platform's per-user state dir
+poll_interval_s = 60                # never polls more often than every 15 s
+max_bytes = 4096
+retention_days = 30
+pending_ttl_s = 604800
+delivery = ["hook"]
+allow_senders = ["*"]
+receipts = true
+commit_subject_prefix = "ai-git-inbox"
+commit_trailers = []
+
+[adapters]
+# actions = "your_package.adapters:action_provider"
+# evidence = "your_package.adapters:take_evidence"
+# commands = "your_package.adapters:machine_command_handler"

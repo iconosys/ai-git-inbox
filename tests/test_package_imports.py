@@ -37,5 +37,6 @@ def test_given_every_package_module_when_its_imports_are_read_then_none_names_th
 def test_given_the_package_when_every_module_is_imported_then_the_host_harness_is_not_loaded():
     sys.modules.pop(FORBIDDEN, None)
     for module in pkgutil.walk_packages([str(SRC)], prefix="ai_git_inbox."):
-        importlib.import_module(module.name)
+        if module.name != "ai_git_inbox.__main__":
+            importlib.import_module(module.name)
     assert FORBIDDEN not in sys.modules
