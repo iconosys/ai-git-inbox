@@ -34,7 +34,7 @@ from ai_git_inbox.envelope import (
     parse_envelope,
     read_deny_literals,
 )
-from ai_git_inbox.ports import STATE_SENT, STATE_UNSENT, Ports
+from ai_git_inbox.ports import STATE_SENT, STATE_UNSENT, Ports, StoreReadError
 from ai_git_inbox.store import GitStore
 from ai_git_inbox.watch import Watcher
 
@@ -561,7 +561,11 @@ def main(argv: Sequence[str] | None = None, env: Mapping[str, str] | None = None
     except (config_mod.ConfigError, ValueError, ImportError, AttributeError) as exc:
         print(f"ai-git-inbox: {exc}", file=sys.stderr)
         return EXIT_FAILED
-    return HANDLERS[args.verb](app, args)
+    try:
+        return HANDLERS[args.verb](app, args)
+    except StoreReadError as exc:
+        print(f"ai-git-inbox: store read failed: {exc}", file=sys.stderr)
+        return EXIT_FAILED
 
 
 if __name__ == "__main__":

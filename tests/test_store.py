@@ -16,7 +16,15 @@ from ai_git_inbox.address import Address
 from ai_git_inbox.config import Config
 from ai_git_inbox.core import Core
 from ai_git_inbox.envelope import SendRefused, build_message
-from ai_git_inbox.ports import STATE_QUEUED, STATE_SENT, STATE_UNSENT, Capabilities, PutOutcome
+from ai_git_inbox.gitrun import GitResult, run_git
+from ai_git_inbox.ports import (
+    STATE_QUEUED,
+    STATE_SENT,
+    STATE_UNSENT,
+    Capabilities,
+    PutOutcome,
+    StoreReadError,
+)
 from ai_git_inbox.sender import InboxSender
 from ai_git_inbox.store import GitStore
 from ai_git_inbox.testing.conformance import StoreConformance, StorePair
@@ -174,3 +182,40 @@ def test_given_a_queued_send_when_the_drain_runs_against_a_working_store_then_it
     assert message.path in git(
         remote, "ls-tree", "-r", "--name-only", "refs/heads/ai-git-inbox/example-host-a"
     )
+
+
+def _receipt_store(clone_b, tmp_path, runner):
+    store = GitStore(
+        repo=clone_b, config=Config(host=BETA.machine, state_dir=str(tmp_path / "s")), runner=runner
+    )
+    message_id = f"{NOW.strftime('%Y-%m-%dT%H%MZ')}-example-alpha-example-host-a-abcd"
+    assert store.put_receipt(message_id, str(BETA), "read", {}).written
+    return store, message_id
+
+
+def test_given_receipts_with_at_signs_in_their_names_when_read_then_no_rev_path_names_one(
+    clone_b, tmp_path
+):
+    calls = []
+
+    def recording(args, repo, stdin=None, *, timeout_s=None):
+        calls.append(args)
+        return run_git(args, repo, stdin, timeout_s=timeout_s)
+
+    store, message_id = _receipt_store(clone_b, tmp_path, recording)
+    calls.clear()
+    assert [f.record.event for f in store.receipts(message_id)] == ["read"]
+    assert not [a for args in calls for a in args if ":" in a and "@" in a.partition(":")[2]]
+
+
+def test_given_a_failing_listing_when_receipts_are_read_then_it_raises_not_returns_none(
+    clone_b, tmp_path
+):
+    def failing_ls_tree(args, repo, stdin=None, *, timeout_s=None):
+        if args[0] == "ls-tree":
+            return GitResult(rc=128, err="fatal: bad object\n")
+        return run_git(args, repo, stdin, timeout_s=timeout_s)
+
+    store, message_id = _receipt_store(clone_b, tmp_path, failing_ls_tree)
+    with pytest.raises(StoreReadError, match="ls-tree"):
+        store.receipts(message_id)

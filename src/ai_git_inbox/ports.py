@@ -79,6 +79,10 @@ class NotFound(LookupError):
     """No message with that id is in the store."""
 
 
+class StoreReadError(OSError):
+    """A store read failed, so its answer is unknown rather than empty."""
+
+
 class MessageStore(Protocol):
     """Where message bytes and their receipts land. The git store is the package default."""
 

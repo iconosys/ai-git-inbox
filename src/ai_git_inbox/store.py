@@ -33,6 +33,7 @@ from ai_git_inbox.ports import (
     PutOutcome,
     ReceiptOutcome,
     StoredMessage,
+    StoreReadError,
 )
 from ai_git_inbox.sender import InboxSender
 
@@ -237,27 +238,36 @@ class GitStore:
         raise NotFound(message_id)
 
     def receipts(self, message_id: str) -> list[rs.Found]:
+        """Every receipt for `message_id` on every fetched ref, read by blob id.
+
+        The listing uses a pathspec and each blob is read by its object id, never by a
+        `<ref>:<path>` revision: receipt names carry `@`, which that syntax does not read on
+        every platform. A failed listing or read raises :class:`StoreReadError`, because "no
+        receipts" read from a git call that failed would look like an unread message.
+        """
         self.ensure_fetched()
         directory = rc.message_receipts_dir(message_id, self.config.layout)
         found = []
         for ref, machine in self.read_refs():
-            listed = self._git(["ls-tree", "-z", "--name-only", f"{ref}:{directory}"])
+            listed = self._git(["ls-tree", "-z", "--full-tree", ref, "--", f"{directory}/"])
             if listed.rc != 0:
-                continue
-            for name in listed.out.split("\0"):
-                if not name.endswith(".json"):
+                raise StoreReadError(f"ls-tree {ref} failed ({refusal_reason(listed)})")
+            for entry in listed.out.split("\0"):
+                meta, _, path = entry.partition("\t")
+                if not path.endswith(".json") or len(meta.split()) != 3:
                     continue
-                shown = self._git(["show", f"{ref}:{directory}/{name}"])
+                _mode, kind, oid = meta.split()
+                if kind != "blob":
+                    continue
+                shown = self._git(["cat-file", "blob", oid])
                 if shown.rc != 0:
-                    continue
+                    raise StoreReadError(f"cat-file {oid} failed ({refusal_reason(shown)})")
                 try:
                     record = rc.parse(shown.out)
                 except rs.RecordError:
                     continue
                 found.append(
-                    rs.Found(
-                        writer_machine=machine, record=record, location=f"{ref}:{directory}/{name}"
-                    )
+                    rs.Found(writer_machine=machine, record=record, location=f"{ref}:{path}")
                 )
         return found
 

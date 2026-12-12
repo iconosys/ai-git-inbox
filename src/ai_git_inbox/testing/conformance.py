@@ -116,7 +116,7 @@ class StoreConformance:
             assert outcome.written, (event, outcome.reason)
         for reader in (pair.sender_store, pair.recipient_store):
             records = {f.record.event: f.record for f in reader.receipts(message_id)}
-            assert set(records) == set(LIFECYCLE_EVENTS)
+            assert set(records) == set(LIFECYCLE_EVENTS), (reader.name, sorted(records))
             for event, record in records.items():
                 assert (record.message_id, record.recipient, record.event) == (
                     message_id,
@@ -139,7 +139,9 @@ class StoreConformance:
         ):
             assert store.put_receipt(message_id, recipient, event, {}).written
         folded = rs.fold(pair.sender_store.receipts(message_id), sender_machine=pair.sender.machine)
-        assert folded.rung(rs.RUNG_GIT_INBOX)[recipient].state == rs.CONFIRMED
+        views = folded.rung(rs.RUNG_GIT_INBOX)
+        assert views.get(recipient) is not None, (sorted(views), len(folded.foreign))
+        assert views[recipient].state == rs.CONFIRMED
 
     def test_given_a_store_when_described_then_it_names_a_domain_and_a_body_limit(self, tmp_path):
         pair = self.make_pair(tmp_path)
