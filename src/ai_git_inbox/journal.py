@@ -6,8 +6,9 @@ lock is held to read and to rewrite, never across a push. A rewrite is atomic (t
 rename) and leaves the file 0600.
 
 The lock is an exclusive `flock` on `<spool>.lock`, or a one-byte `msvcrt` lock where there is no
-`fcntl` (Windows). The holder writes `pid=<pid> caller=<holder>` into the lock file, so a caller
-still waiting past its bound is refused with `LockBusy` naming who holds it.
+`fcntl` (Windows), taken past the holder line so a waiter can still read it. The holder writes
+`pid=<pid> caller=<holder>` into the lock file, so a caller still waiting past its bound is
+refused with `LockBusy` naming who holds it.
 """
 
 from __future__ import annotations
@@ -39,6 +40,7 @@ DEFAULT_LOCK_TIMEOUT_S = 10.0
 DEFAULT_HOLDER = "ai-git-inbox"
 _LOCK_POLL_S = 0.05
 _MAX_HOLDER_LEN = 200
+_BYTE_LOCK_OFFSET = 1 << 20
 _PROC_LOCKS_MIN_FIELDS = 6
 _BUSY_ERRNOS = (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES, errno.EDEADLK)
 
@@ -53,7 +55,7 @@ def _try_lock(fd: int) -> bool:
         if _fcntl is not None:
             _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
         else:
-            os.lseek(fd, 0, os.SEEK_SET)
+            os.lseek(fd, _BYTE_LOCK_OFFSET, os.SEEK_SET)
             _msvcrt.locking(fd, _msvcrt.LK_NBLCK, 1)
     except OSError as exc:
         if isinstance(exc, BlockingIOError) or exc.errno in _BUSY_ERRNOS:
@@ -66,7 +68,7 @@ def _unlock(fd: int) -> None:
     if _fcntl is not None:
         _fcntl.flock(fd, _fcntl.LOCK_UN)
     else:
-        os.lseek(fd, 0, os.SEEK_SET)
+        os.lseek(fd, _BYTE_LOCK_OFFSET, os.SEEK_SET)
         _msvcrt.locking(fd, _msvcrt.LK_UNLCK, 1)
 
 

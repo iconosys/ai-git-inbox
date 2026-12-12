@@ -99,12 +99,13 @@ def test_given_a_held_lock_when_a_commit_waits_past_its_bound_then_it_refuses_na
             "-c",
             textwrap.dedent(
                 f"""
+                import os
                 import sys
                 from pathlib import Path
                 from ai_git_inbox import receipts
                 pending = receipts.PendingReceipts(Path({str(state / journal.RECEIPTS_PENDING)!r}))
                 with pending.locked(holder="stuck-notifier"):
-                    print("held", flush=True)
+                    print(os.getpid(), flush=True)
                     sys.stdin.readline()
                 """
             ),
@@ -114,7 +115,7 @@ def test_given_a_held_lock_when_a_commit_waits_past_its_bound_then_it_refuses_na
         text=True,
     )
     try:
-        assert holder.stdout.readline().strip() == "held"
+        holder_pid = int(holder.stdout.readline())
         writer = receipts.ReceiptWriter(sender=_NoPush(), state_dir=state)
         started = time.monotonic()
         outcome = writer.commit([_record()], wait_s=BOUND_S)
@@ -123,7 +124,7 @@ def test_given_a_held_lock_when_a_commit_waits_past_its_bound_then_it_refuses_na
         holder.communicate("\n", timeout=UNBOUNDED_S)
 
     assert outcome.reason == (
-        f"pending-receipts-busy: receipts-pending.jsonl.lock held by pid={holder.pid} "
+        f"pending-receipts-busy: receipts-pending.jsonl.lock held by pid={holder_pid} "
         f"caller=stuck-notifier after {BOUND_S:g}s"
     )
     assert (outcome.ok, outcome.durable, outcome.pending) == (False, False, 1)
@@ -199,7 +200,8 @@ def test_given_a_rewrite_of_the_pending_set_when_saved_then_it_is_fsynced_and_06
     finally:
         os.umask(old_umask)
 
-    assert stat.S_IMODE(pending.path.stat().st_mode) == 0o600
+    if os.name != "nt":
+        assert stat.S_IMODE(pending.path.stat().st_mode) == 0o600
     assert len(synced) == 1 and synced[0] != str(pending.path)
     assert pending.load() == [_record()]
 
@@ -244,8 +246,8 @@ def test_given_no_fcntl_when_two_writers_contend_then_the_byte_lock_excludes_and
 
     assert "held by pid=" in str(busy.value) and "caller=notifier" in str(busy.value)
     assert {(mode, offset, nbytes) for mode, offset, nbytes in locks.calls} == {
-        (locks.LK_NBLCK, 0, 1),
-        (locks.LK_UNLCK, 0, 1),
+        (locks.LK_NBLCK, journal._BYTE_LOCK_OFFSET, 1),
+        (locks.LK_UNLCK, journal._BYTE_LOCK_OFFSET, 1),
     }
 
 
@@ -272,7 +274,8 @@ def test_given_a_receipts_subject_prefix_when_a_receipt_is_put_then_the_commit_s
 ):
     config_file = tmp_path / "ai-git-inbox.toml"
     config_file.write_text(
-        f'host = "example-host-b"\nstate_dir = "{tmp_path / "state"}"\n{toml}', encoding="utf-8"
+        f'host = "example-host-b"\nstate_dir = "{(tmp_path / "state").as_posix()}"\n{toml}',
+        encoding="utf-8",
     )
     store = GitStore(repo=clone_b, config=cfg.load(clone_b, env={}, path=config_file))
 
