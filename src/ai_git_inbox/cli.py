@@ -42,7 +42,14 @@ from ai_git_inbox.envelope import (
     parse_envelope,
     read_deny_literals,
 )
-from ai_git_inbox.ports import STATE_SENT, STATE_UNSENT, Ports, StoreReadError
+from ai_git_inbox.ports import (
+    STATE_QUEUED,
+    STATE_SENT,
+    STATE_UNSENT,
+    ActionRefused,
+    Ports,
+    StoreReadError,
+)
 from ai_git_inbox.store import GitStore, InboxFile
 from ai_git_inbox.watch import LedgerUnreadable, Watcher
 
@@ -266,29 +273,294 @@ def _broadcast_budget(
     if sender.slug in cfg.broadcast_exempt_senders:
         return False
     reasons = cfg.broadcast_reasons
+    key = cfg.config_key_prefix
     if not args.broadcast_reason:
+        needs = (
+            f"is for a fleet-wide {' or '.join(reasons)} only: pass --broadcast-reason "
+            f"{'|'.join(reasons)} ({cfg.broadcast_rule_doc})"
+            if cfg.broadcast_rule_doc
+            else f"needs --broadcast-reason {'|'.join(reasons)}"
+        )
         raise SendRefused(
             "broadcast-needs-reason",
-            "address the sessions that must act (slug@machine); a wildcard send needs "
-            f"--broadcast-reason {'|'.join(reasons)}",
+            f"address the sessions that must act (slug@machine); a wildcard send {needs}",
         )
     if args.broadcast_reason not in reasons:
         raise SendRefused(
             "broadcast-reason-unknown",
-            f"{args.broadcast_reason!r} is not one of {', '.join(reasons)} (broadcast_reasons)",
+            f"{args.broadcast_reason!r} is not one of {', '.join(reasons)} "
+            f"({key}broadcast_reasons)",
         )
     sent = _recent_broadcasts(cfg, sender)
     if sent >= cfg.broadcast_max_per_window:
         raise SendRefused(
             "broadcast-budget",
             f"{sender} sent {sent} wildcard message(s) in the last {cfg.broadcast_window_s} s, "
-            f"the limit is {cfg.broadcast_max_per_window} (broadcast_max_per_window); address "
-            "the sessions that must act instead",
+            f"the limit is {cfg.broadcast_max_per_window} ({key}broadcast_max_per_window); "
+            "address the sessions that must act instead",
         )
     return True
 
 
+def _warn_addressees(warnings: Sequence[str]) -> None:
+    for warning in warnings:
+        print(f"git-inbox: warning (unverified-addressee): {warning}", file=sys.stderr)
+
+
+def _provider_actions(
+    app: App, args: argparse.Namespace, entries: Sequence[str], body: str
+) -> tuple[str, tuple[Any, ...], str]:
+    """The `ActionProvider`'s check of the `--action` entries; the body is unchanged."""
+    try:
+        actions = tuple(parse_action(entry) for entry in entries)
+    except EnvelopeError as exc:
+        raise SendRefused(GIT_INBOX_BAD_ACTION, str(exc)) from exc
+    if not actions:
+        return body, (), ""
+    provider = app.ports.actions
+    if provider is None:
+        raise ActionRefused(
+            actions[0],
+            "no-action-provider",
+            "a message with actions needs an ActionProvider adapter",
+        )
+    for check in provider.check(
+        actions, allow_assigned=args.allow_assigned, published_head=args.published_head or ""
+    ):
+        if check.failure:
+            raise ActionRefused(check.action, check.failure, check.detail)
+    return body, actions, ACTIONS_NOTE_ASSIGNED_ALLOWED if args.allow_assigned else ""
+
+
+def _git_inbox_message(
+    app: App, args: argparse.Namespace, hooked: hosted.SendHooks
+) -> tuple[Any, Any, Address, tuple[str, ...], bool]:
+    """`(message, resolved, sender, noted warnings, counted)` in the `git-inbox`
+    CLI's order; raises `AddressError`, `SendRefused` or `ActionRefused` before any write."""
+    resolved = hooked.recipients.resolve(",".join(args.to))
+    to = resolved.to
+    if not args.allow_unknown_machine:
+        known = set(app.config.machines) | resolved.known_machines
+        unknown = sorted({a.machine for a in to if a.machine != WILDCARD} - known)
+        if unknown:
+            raise SendRefused(
+                "unknown-machine", f"{', '.join(unknown)} (pass --allow-unknown-machine)"
+            )
+    _warn_addressees(resolved.warnings)
+    noted: tuple[str, ...] = ()
+    checker = app.ports.addressees
+    if checker is not None and not args.allow_unknown_session:
+        verdict = checker.check(to)
+        if verdict.refused:
+            raise SendRefused(
+                "unknown-session",
+                f"{'; '.join(verdict.refused)} (pass --allow-unknown-session)",
+            )
+        noted = verdict.noted
+        _warn_addressees((*noted, *verdict.warnings))
+    me = hooked.identities.me()
+    counted = _broadcast_budget(app, args, to, me)
+    deny = read_deny_literals(Path(args.deny_pattern_file)) if args.deny_pattern_file else ()
+    body = _body(args)
+    entries = tuple(args.action or ())
+    if hooked.actions_body is not None:
+        body, actions, actions_note = hooked.actions_body.render(
+            entries,
+            body,
+            allow_assigned=args.allow_assigned,
+            published_head=args.published_head or "",
+        )
+    else:
+        body, actions, actions_note = _provider_actions(app, args, entries, body)
+    message = hooked.messages.build(
+        sender=me,
+        to=to,
+        re=args.re,
+        body=body,
+        max_bytes=app.config.max_bytes,
+        deny_literals=deny,
+        message_id=args.id,
+        actions=actions,
+        actions_note=actions_note,
+    )
+    return message, resolved, me, noted, counted
+
+
+def _copy_state(record: Mapping[str, Any]) -> str:
+    """Nothing for a pushed forwarded copy, else why it is not on the remote yet."""
+    if record["sent"]:
+        return ""
+    reason = f": {record['reason']}" if record.get("reason") else ""
+    held = "queued for the notifier to retry" if record["queued"] else "not queued"
+    return f" not sent{reason}, {held}"
+
+
+def _send_copies(outbox: Any, copies: Sequence[Any]) -> list[dict[str, Any]]:
+    """Journal and push each forwarded copy; an unpushed copy stays journaled."""
+    records = []
+    for copy in copies:
+        try:
+            outbox.queue(copy)
+            journaled = True
+        except OSError:
+            journaled = False
+        outcome = outbox.send(copy)
+        if outcome.sent:
+            try:
+                outbox.remove({copy.envelope.id})
+            except OSError:
+                pass
+        records.append(
+            {
+                **outcome.as_record(),
+                "forwarded_for": copy.envelope.forwarded_for,
+                "queued": journaled and not outcome.sent,
+            }
+        )
+    return records
+
+
+def _git_inbox_deliver(  # noqa: PLR0913 - the send, its forwards and the record's warnings
+    app: App,
+    args: argparse.Namespace,
+    hooked: hosted.SendHooks,
+    message: Any,
+    forwards: Sequence[Any],
+    noted: tuple[str, ...],
+) -> int:
+    """Guard, journal, push and report the `git-inbox` CLI's way; `queued` is reported only for
+    a message the journal holds."""
+    if hooked.send_guard is not None and (refused := hooked.send_guard.refusal(message)):
+        return _refuse(args, *refused)
+    outbox = hooked.outbox
+    withheld = outbox.withheld(message)
+    if withheld is not None:
+        _emit(
+            args,
+            {"id": message.envelope.id, "state": "refused", "reason": withheld},
+            f"git-inbox: refused {message.envelope.id}: {withheld}",
+            error=True,
+        )
+        return EXIT_REFUSED
+    journal_error: OSError | None = None
+    try:
+        outbox.queue(message)
+    except OSError as exc:
+        journal_error = exc
+    outcome = outbox.send(message)
+    forwarded = _send_copies(outbox, hooked.messages.copies(message, forwards, outcome))
+
+    def emit(record: dict[str, Any], line: str, *, error: bool = False) -> None:
+        if noted:
+            record["warnings"] = noted
+        if forwarded:
+            record = {**record, "forwarded": forwarded}
+            line += "; forwarded " + ", ".join(
+                f"{r['id']} -> {r['recipients']} ({r['forwarded_for']})" + _copy_state(r)
+                for r in forwarded
+            )
+        _emit(args, record, line, error=error)
+
+    if not outcome.sent and journal_error:
+        emit(
+            {
+                **outcome.as_record(),
+                "queued": False,
+                "state": "failed",
+                "reason": "journal-unavailable",
+                "detail": f"queue-failed ({journal_error}); push: {outcome.reason}",
+                "journal": "failed",
+                "journal_error": type(journal_error).__name__,
+            },
+            f"git-inbox: unsent {outcome.id} on {outcome.ref}: {outcome.reason}; "
+            f"NOT queued ({journal_error}), so nothing will resend it",
+            error=True,
+        )
+        return EXIT_FAILED
+    if journal_error:
+        emit(
+            {
+                **outcome.as_record(),
+                "state": "delivered",
+                "journal": "failed",
+                "journal_error": type(journal_error).__name__,
+            },
+            f"sent {outcome.id} -> {outcome.recipients}; verify: {outcome.verify}; "
+            f"the outbox journal is unavailable ({type(journal_error).__name__})",
+        )
+        return EXIT_OK
+    if not outcome.sent:
+        verify = outbox.verify_command(message.path)
+        emit(
+            {**outcome.as_record(), "queued": True, "state": STATE_QUEUED, "verify": verify},
+            f"git-inbox: queued {outcome.id} on {outcome.ref}: {outcome.reason}; "
+            f"the notifier delivers it, do not re-send; verify: {verify}",
+            error=True,
+        )
+        return EXIT_OK
+    try:
+        outbox.remove({message.envelope.id})
+    except OSError:
+        pass
+    emit(
+        outcome.as_record(),
+        f"sent {outcome.id} -> {outcome.recipients}; verify: {outcome.verify}",
+    )
+    return EXIT_OK
+
+
+def _git_inbox_send(app: App, args: argparse.Namespace) -> int:
+    """`hosted`'s send steps in the `git-inbox` CLI's order, with its records and lines."""
+    hooked = hosted.send_hooks(app)
+    try:
+        message, resolved, me, noted, counted = _git_inbox_message(app, args, hooked)
+    except AddressError as exc:
+        return _refuse(args, "bad-address", str(exc))
+    except SendRefused as exc:
+        return _send_refused(args, exc)
+    except ActionRefused as exc:
+        _emit(
+            args,
+            {
+                "sent": False,
+                "refused": exc.check,
+                "action": str(exc.action),
+                "detail": exc.detail,
+            },
+            f"git-inbox: refused ({exc.check}): {exc.action}: {exc.detail}",
+            error=True,
+        )
+        return EXIT_ACTION_REFUSED
+    if args.dry_run:
+        record: dict[str, Any] = {
+            "sent": False,
+            "dry_run": True,
+            "id": message.envelope.id,
+            "path": message.path,
+            "text": message.text,
+        }
+        if noted:
+            record["warnings"] = noted
+        if copies := hooked.messages.copies(message, resolved.forwards, None):
+            record["forwarded"] = [
+                {"id": c.envelope.id, "path": c.path, "text": c.text} for c in copies
+            ]
+        _emit(
+            args,
+            record,
+            f"dry-run {message.envelope.id} -> {format_addresses(message.envelope.to)}; "
+            f"path {message.path}\n\n{message.text}",
+        )
+        return EXIT_OK
+    code = _git_inbox_deliver(app, args, hooked, message, resolved.forwards, noted)
+    if code == EXIT_OK and counted:
+        _record_broadcast(app, args, me, message.envelope.id)
+    return code
+
+
 def send_command(app: App, args: argparse.Namespace) -> int:
+    if _git_inbox(args):
+        return _git_inbox_send(app, args)
     try:
         to = parse_addresses(",".join(args.to))
     except AddressError as exc:

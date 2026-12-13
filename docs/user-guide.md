@@ -146,6 +146,7 @@ extracted from printed, for callers that parse it:
 | `parse --source <inbox>` | fetches, then reads the fetched inbox refs | reads the remote-tracking `refs/remotes/<remote>/<inbox>/*` a plain `git fetch` left, without fetching; each record's `source` is the ref without `refs/remotes/` |
 | `match` text line | `b=direct, c=broadcast` | `<machine>: direct b; broadcast c; pending -` |
 | `status` of an id on no fetched ref | exit 7 at `tip` | exit 0, `found: false`, with `fetch` (`fetch failed (<reason>)` when it failed) and `last_watcher_fetch_at` |
+| `send` | the core send path; `{"state", "sent", "id", "rung", ...}` | `ai_git_inbox.hosted`'s send steps in the `git-inbox` CLI's order, each host step a port (`docs/ports.md`): every refusal's detail starts `<reason>: `; an action refusal is `{"sent": false, "refused", "action", "detail"}`; a dry run is `{"sent": false, "dry_run": true, "id", "path", "text"}`; a send prints the sender's outcome record, `queued` (exit 0) when the journal holds an unlanded message, and `state: failed` (exit 1) when neither landed nor journaled |
 | `take`, `settle`, `confirm` | `lifecycle`'s steps; one receipt commit per recipient | `ai_git_inbox.hosted`'s steps in the `git-inbox` CLI's order, each host step a port (`docs/ports.md`): an unread recipient refuses at `state` with `<refusal> (state <label>)`, every receipt lands in one commit, and each prints `<event> <id> for <recipient>; verify: git show <remote>/<ref>:<path>` (`{"ok", "receipts", "pending", "reason"}` in `--json`; exit 1 while pending) |
 
 ## Exit codes
