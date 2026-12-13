@@ -73,6 +73,8 @@ DIALECT_GIT_INBOX = "git-inbox"
 DIALECTS = (DIALECT_PACKAGE, DIALECT_GIT_INBOX)
 #: The `git-inbox` dialect's name for the step that finds a message on a fetched ref.
 GIT_INBOX_LOCATE_STEP = "message"
+#: The `git-inbox` dialect's refusal name for an `--action` entry that does not parse.
+GIT_INBOX_BAD_ACTION = "bad-action"
 #: `parse --source main`: messages committed to the remote's main branch.
 SOURCE_MAIN = "main"
 BROADCAST_LEDGER = "broadcast-sends.jsonl"
@@ -151,19 +153,45 @@ def _refuse(args: argparse.Namespace, reason: str, detail: str, code: int = EXIT
     return code
 
 
-def _step_refused(args: argparse.Namespace, verb: str, exc: lifecycle.StepRefused) -> int:
+def _fetch_failure(app: App, args: argparse.Namespace) -> str:
+    """Why the last inbox fetch failed, "" when it did not; the `git-inbox` dialect wraps it."""
+    reason = app.store.fetch_reason
+    return f"fetch failed ({reason})" if reason and _git_inbox(args) else reason
+
+
+def _step_refused(
+    args: argparse.Namespace,
+    verb: str,
+    exc: lifecycle.StepRefused,
+    app: App | None = None,
+    message_id: str = "",
+) -> int:
+    """With `app` and `message_id`, the `git-inbox` dialect names the read namespace and the
+    failed fetch in a locate refusal."""
     if not _git_inbox(args):
         return _refuse(
             args, exc.step, f"{verb} refused at {exc.step}: {exc.detail}", EXIT_STEP_REFUSED
         )
-    step = GIT_INBOX_LOCATE_STEP if exc.step == lifecycle.STEP_TIP else exc.step
+    step, detail = exc.step, exc.detail
+    if step == lifecycle.STEP_TIP:
+        step = GIT_INBOX_LOCATE_STEP
+        if app is not None and message_id:
+            fetch = _fetch_failure(app, args)
+            detail = f"{message_id} is on no fetched {app.config.read_namespace}* tip" + (
+                f"; {fetch}" if fetch else ""
+            )
     _emit(
         args,
-        {"ok": False, "refused": step, "detail": exc.detail},
-        f"{args.dialect}: {verb} refused at {step}: {exc.detail}",
+        {"ok": False, "refused": step, "detail": detail},
+        f"{args.dialect}: {verb} refused at {step}: {detail}",
         error=True,
     )
     return EXIT_STEP_REFUSED
+
+
+def _send_refused(args: argparse.Namespace, exc: SendRefused) -> int:
+    """The `git-inbox` dialect's detail is the refusal's own text, `<reason>: <detail>`."""
+    return _refuse(args, exc.reason, str(exc) if _git_inbox(args) else exc.detail or exc.reason)
 
 
 def _me_or_refuse(app: App, args: argparse.Namespace) -> Address | int:
@@ -288,10 +316,12 @@ def send_command(app: App, args: argparse.Namespace) -> int:
     try:
         counted = _broadcast_budget(app, args, to, me)
     except SendRefused as exc:
-        return _refuse(args, exc.reason, exc.detail or exc.reason)
+        return _send_refused(args, exc)
     try:
         actions = tuple(parse_action(entry) for entry in args.action)
     except EnvelopeError as exc:
+        if _git_inbox(args):
+            return _send_refused(args, SendRefused(GIT_INBOX_BAD_ACTION, str(exc)))
         return _refuse(args, "malformed-action", str(exc))
     actions_note = ""
     if actions:
@@ -328,7 +358,7 @@ def send_command(app: App, args: argparse.Namespace) -> int:
         )
         rung, _store = app.core.check(message)
     except SendRefused as exc:
-        return _refuse(args, exc.reason, exc.detail or exc.reason)
+        return _send_refused(args, exc)
     if args.dry_run:
         record = {"state": "dry-run", "id": message.envelope.id, "path": message.path, "rung": rung}
         _emit(
@@ -420,12 +450,41 @@ def _source_files(
     return found
 
 
+def _git_inbox_source_files(
+    app: App, args: argparse.Namespace, source: str
+) -> list[tuple[str, InboxFile, str]]:
+    """The `git-inbox` dialect's `--source`: the remote-tracking refs a plain `git fetch` left,
+    read without fetching, each ref's files under the inbox (or `--to-slug`) directory in tree
+    order, as `(source name, file, text)`. Raises :class:`StoreReadError` naming why not."""
+    remote = app.config.remote
+    if source == SOURCE_MAIN:
+        refs = [f"refs/remotes/{remote}/main"]
+    else:
+        refs = app.store.refs_under(f"refs/remotes/{remote}/{source}/")
+    if not refs:
+        raise StoreReadError(f"no fetched {source} ref under refs/remotes/; run git fetch first")
+    inbox_dir = app.config.inbox_dir
+    directory = f"{inbox_dir}/{args.to_slug}" if args.to_slug else inbox_dir
+    cutoff = (
+        dt.datetime.now(dt.UTC) - dt.timedelta(hours=args.since_hours) if args.since_hours else None
+    )
+    found = []
+    for ref in refs:
+        for file in app.store.directory_files(ref, directory):
+            stamp = file_stamp(file.path)
+            if cutoff is None or stamp is None or stamp >= cutoff:
+                found.append((ref.removeprefix("refs/remotes/"), file))
+    texts = app.store.blob_texts([file.blob for _name, file in found])
+    return [(name, file, texts.get(file.blob, "")) for name, file in found]
+
+
 def _parse_record(
     app: App, args: argparse.Namespace, text: str, path: str, source: str
 ) -> dict[str, Any]:
+    max_bytes = app.config.max_bytes if _git_inbox(args) else None
     try:
         envelope = parse_envelope(
-            text, path=path, source=source, max_bytes=None, layout=app.config.layout
+            text, path=path, source=source, max_bytes=max_bytes, layout=app.config.layout
         )
     except EnvelopeError as exc:
         if _git_inbox(args):
@@ -471,13 +530,26 @@ def parse_command(app: App, args: argparse.Namespace) -> int:
         try:
             text = Path(name).read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as exc:
+            if _git_inbox(args):
+                _emit(args, {"error": str(exc)}, f"{args.dialect}: {exc}", error=True)
+                return EXIT_FAILED
             failed = True
             records.append({"path": shown, "error": str(exc)})
             continue
         record = _parse_record(app, args, text, shown, "file")
         failed = failed or "error" in record or "refused" in record
         records.append(record)
-    if source:
+    if source and _git_inbox(args):
+        try:
+            sourced = _git_inbox_source_files(app, args, source)
+        except StoreReadError as exc:
+            _emit(args, {"error": str(exc)}, f"{args.dialect}: {exc}", error=True)
+            return EXIT_FAILED
+        for name, file, text in sourced:
+            record = _parse_record(app, args, text, file.path, name)
+            failed = failed or "refused" in record
+            records.append(record)
+    elif source:
         found = _source_files(app, args, source)
         if found is None:
             detail = f"no fetched {source} ref under refs/remotes/; run git fetch first"
@@ -580,7 +652,7 @@ def _git_inbox_status(app: App, args: argparse.Namespace) -> int:
     """Exits 0 for an id on no fetched ref too: `found` is false and its receipts still fold."""
     view = lifecycle.status_view(app.store, args.message_id)
     envelope = view.stored.envelope if view.stored is not None else None
-    fetch = app.store.fetch_reason
+    fetch = _fetch_failure(app, args)
     record: dict[str, Any] = {
         "message_id": args.message_id,
         "found": envelope is not None,
@@ -604,7 +676,7 @@ def _git_inbox_status(app: App, args: argparse.Namespace) -> int:
     )
     if fetch:
         print(
-            f"  ({fetch}; the watcher last fetched at "
+            f"  ({fetch}; the notifier last fetched at "
             f"{record['last_watcher_fetch_at'] or 'unknown'})"
         )
     for row in view.rows:
@@ -668,7 +740,7 @@ def take_command(app: App, args: argparse.Namespace) -> int:
             keep_status=args.keep_status,
         )
     except lifecycle.StepRefused as exc:
-        return _step_refused(args, "take", exc)
+        return _step_refused(args, "take", exc, app, args.message_id)
     _emit(
         args,
         {"state": "taken", "id": args.message_id, "receipt": location},
@@ -692,7 +764,7 @@ def settle_command(app: App, args: argparse.Namespace) -> int:
             left_unassigned=args.left_unassigned,
         )
     except lifecycle.StepRefused as exc:
-        return _step_refused(args, "settle", exc)
+        return _step_refused(args, "settle", exc, app, args.message_id)
     defaults.clear_notice(app.config.state_path, me.slug, args.message_id)
     _emit(
         args,
@@ -717,7 +789,7 @@ def confirm_command(app: App, args: argparse.Namespace) -> int:
     try:
         outcomes = lifecycle.confirm(app.store, args.message_id, me, app.ports)
     except lifecycle.StepRefused as exc:
-        return _step_refused(args, "confirm", exc)
+        return _step_refused(args, "confirm", exc, app, args.message_id)
     refused = [o for o in outcomes if o.field]
     for outcome in outcomes:
         _emit(
