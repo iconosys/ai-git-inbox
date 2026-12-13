@@ -331,3 +331,14 @@ def test_given_records_folded_one_at_a_time_when_compared_then_the_view_is_the_l
 
     assert view == ledger.read()
     assert view.read_claims == {("m-1", "alpha")}
+
+
+@pytest.mark.parametrize("raw", [b"\xff\xfe", b'{"id": "m-1"}\n\xff\xfe', b'\xff\n{"id": "m-1"}\n'])
+def test_given_bytes_that_are_not_utf8_when_read_strictly_then_even_a_last_line_is_unreadable(
+    ledger_path: Path, raw: bytes
+) -> None:
+    ledger_path.parent.mkdir(parents=True)
+    ledger_path.write_bytes(raw)
+
+    with pytest.raises(LedgerUnreadable, match=r"\(line \d is not UTF-8\)$"):
+        Ledger(ledger_path).read()

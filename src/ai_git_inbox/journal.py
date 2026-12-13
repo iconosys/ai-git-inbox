@@ -209,10 +209,17 @@ class Spool:
             raise self._unreadable(type(exc).__name__) from exc
 
     def iter_records(self, lines: list[bytes], *, strict: bool = False) -> Iterator[dict[str, Any]]:
-        """Each line's record, parsed as it is reached, so a caller need not hold them all."""
+        """Each line's record, parsed as it is reached, so a caller need not hold them all.
+
+        Records are written as ASCII JSON, so a torn tail is still valid UTF-8: `strict` raises
+        for a line that is not, wherever it is."""
         for number, line in enumerate(lines, start=1):
             try:
                 record = json.loads(line.decode("utf-8"))
+            except UnicodeDecodeError:
+                if strict:
+                    raise self._unreadable(f"line {number} is not UTF-8") from None
+                record = None
             except ValueError:
                 record = None
             if isinstance(record, dict):
