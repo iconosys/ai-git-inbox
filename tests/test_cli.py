@@ -54,6 +54,15 @@ def _send(capsys, repo, env, *extra: str, to: str = BETA) -> tuple[int, dict]:
     return code, _json(out or err)
 
 
+def _read_error(path: Path) -> str:
+    """The text reading the absent `path` raises, as this OS words it."""
+    try:
+        path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return str(exc)
+    raise AssertionError(f"{path} exists")
+
+
 def _refs(remote: Path) -> str:
     return git(remote, "for-each-ref", "refs/heads/ai-git-inbox/")
 
@@ -796,21 +805,15 @@ def test_given_git_inbox_and_an_unreadable_body_file_when_sending_then_exit_5_in
     capsys, clone_a, remote, tmp_path
 ):
     body = tmp_path / "absent.md"
+    detail = f"body-file-unreadable: {body}: {_read_error(body)}"
     env = _env(tmp_path, HOST_A, "example-alpha", **GIT_INBOX)
     argv = ("send", "--to", BETA, "--re", "hi", "--body-file", str(body))
     code, out, err = run(capsys, clone_a, env, *argv, "--json")
     assert (code, err) == (5, "")
-    assert json.loads(out) == {
-        "sent": False,
-        "refused": "body-file-unreadable",
-        "detail": f"body-file-unreadable: {body}: [Errno 2] No such file or directory: '{body}'",
-    }
+    assert json.loads(out) == {"sent": False, "refused": "body-file-unreadable", "detail": detail}
     code, out, err = run(capsys, clone_a, env, *argv)
     assert (code, out) == (5, "")
-    assert err == (
-        "git-inbox: refused (body-file-unreadable): body-file-unreadable: "
-        f"{body}: [Errno 2] No such file or directory: '{body}'\n"
-    )
+    assert err == f"git-inbox: refused (body-file-unreadable): {detail}\n"
     assert _refs(remote) == ""
 
 
@@ -894,10 +897,7 @@ def test_given_git_inbox_and_an_unreadable_file_when_parsed_then_one_error_exit_
     good.write_text(MESSAGE)
     absent = tmp_path / "absent.md"
     code, out, _ = run(capsys, clone_a, GIT_INBOX, "parse", str(good), str(absent), "--json")
-    assert (code, json.loads(out)) == (
-        1,
-        {"error": f"[Errno 2] No such file or directory: '{absent}'"},
-    )
+    assert (code, json.loads(out)) == (1, {"error": _read_error(absent)})
 
 
 def test_given_git_inbox_and_a_file_over_max_bytes_when_parsed_then_it_is_refused(capsys, clone_a):
