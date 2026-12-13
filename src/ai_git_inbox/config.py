@@ -88,6 +88,10 @@ class Config:
     broadcast_exempt_senders: tuple[str, ...] = ()
     broadcast_window_s: int = 86400
     broadcast_max_per_window: int = 4
+    #: Set, a wildcard send with no reason names this rule (a document) and every listed reason.
+    broadcast_rule_doc: str = ""
+    #: Put before each config key a send refusal names, as in `[section].broadcast_reasons`.
+    config_key_prefix: str = ""
     #: Watcher-loop choices a consumer can pin; each default is the standalone watcher's.
     #: `<remote ref>:<local ref>` pairs fetched beside the inbox refs and read as message tips.
     fetch_also: tuple[str, ...] = ()

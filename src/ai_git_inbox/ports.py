@@ -198,12 +198,97 @@ class AddresseeVerdict:
 
     refused: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
+    #: Printed before `warnings`; the `git-inbox` dialect's send also carries them on its record.
+    noted: tuple[str, ...] = ()
 
 
 class AddresseeCheck(Protocol):
     def check(self, to: Sequence[Address]) -> AddresseeVerdict:
         """Whether each named addressee is a known session; `send --allow-unknown-session`
         skips this."""
+
+
+class ActionRefused(Exception):
+    """One action failed a send's check; `check` names the check."""
+
+    def __init__(self, action: Action, check: str, detail: str) -> None:
+        self.action = action
+        self.check = check
+        self.detail = detail
+        super().__init__(f"{action}: {check}: {detail}")
+
+
+@dataclass(frozen=True)
+class Resolved:
+    """Whom a `git-inbox` dialect send goes to. `known_machines` join `machines` for the
+    unknown-machine check; `forwards` are handed to `SendMessages.copies`; `warnings` print
+    as unverified addressees once the machines pass."""
+
+    to: tuple[Address, ...]
+    known_machines: frozenset[str] = frozenset()
+    forwards: tuple[Any, ...] = ()
+    warnings: tuple[str, ...] = ()
+
+
+class Recipients(Protocol):
+    def resolve(self, to: str) -> Resolved:
+        """The addressees of a comma-separated `--to`; raises `AddressError`."""
+
+
+class SendMessages(Protocol):
+    def build(
+        self,
+        *,
+        sender: Address,
+        to: tuple[Address, ...],
+        re: str,
+        body: str,
+        max_bytes: int,
+        deny_literals: Sequence[str],
+        message_id: str | None,
+        actions: tuple[Action, ...],
+        actions_note: str,
+    ) -> Message:
+        """The message to send; raises `SendRefused`."""
+
+    def copies(self, message: Message, forwards: Sequence[Any], landed: Any) -> list[Message]:
+        """One message per forward; `landed` is the original's `SendOutcome`, None in a dry run."""
+
+
+class ActionsBody(Protocol):
+    def render(
+        self,
+        entries: Sequence[str],
+        body: str,
+        *,
+        allow_assigned: bool,
+        published_head: str,
+    ) -> tuple[str, tuple[Action, ...], str]:
+        """`(body, actions, actions note)` for the `--action` entries once every action passes;
+        raises `SendRefused` for an entry that does not parse, else `ActionRefused`."""
+
+
+class SendGuard(Protocol):
+    def refusal(self, message: Message) -> tuple[str, str] | None:
+        """`(reason, detail)` when this send may not go out, checked after a dry run."""
+
+
+class Outbox(Protocol):
+    """Where a `git-inbox` dialect send goes: the journal it waits in, and the push."""
+
+    def withheld(self, message: Message) -> str | None:
+        """Why the push would refuse `message`'s text, None to send."""
+
+    def queue(self, message: Message) -> None:
+        """Journal `message` before its first write; raises `OSError`."""
+
+    def remove(self, ids: set[str]) -> None:
+        """Drop the landed `ids` from the journal; raises `OSError`."""
+
+    def send(self, message: Message) -> Any:
+        """Commit and push `message`; a `sender.SendOutcome`."""
+
+    def verify_command(self, path: str) -> str: ...
 
 
 class TakeEvidence(Protocol):
@@ -320,6 +405,11 @@ class Ports:
     task_steps: TaskSteps | None = None
     receipt_sink: ReceiptSink | None = None
     after_receipts: AfterReceipts | None = None
+    recipients: Recipients | None = None
+    send_messages: SendMessages | None = None
+    actions_body: ActionsBody | None = None
+    send_guard: SendGuard | None = None
+    outbox: Outbox | None = None
 
     def need(self, name: str) -> Any:
         value = getattr(self, name)
@@ -343,4 +433,9 @@ _PORT_NAMES = {
     "task_steps": "TaskSteps",
     "receipt_sink": "ReceiptSink",
     "after_receipts": "AfterReceipts",
+    "recipients": "Recipients",
+    "send_messages": "SendMessages",
+    "actions_body": "ActionsBody",
+    "send_guard": "SendGuard",
+    "outbox": "Outbox",
 }

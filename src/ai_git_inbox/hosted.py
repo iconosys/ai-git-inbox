@@ -1,4 +1,11 @@
-"""The `git-inbox` dialect's take, settle and confirm, each host step a port.
+"""The `git-inbox` dialect's send, take, settle and confirm, each host step a port.
+
+A send resolves its addressees (`Recipients`), checks their machines and sessions, its sender
+and broadcast budget, renders its actions (`ActionsBody`), builds the message
+(`SendMessages`), then, past a dry run, asks the `SendGuard`, journals and pushes it through
+the `Outbox`, and sends each forwarded copy the same way. Unset, each is the package's own: the
+parsed `--to`, `build_message` with no copies, the `ActionProvider`'s check, no guard, and the
+send journal and the git store's sender.
 
 The steps run in the order the `git-inbox` CLI ran them: who this session is, the message on a
 fetched ref (and, when that fetch failed and `tracking_fallback` is set, on the remote-tracking
@@ -14,13 +21,14 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from ai_git_inbox import defaults, lifecycle
+from ai_git_inbox import defaults, journal, lifecycle
 from ai_git_inbox import receipts as rc
 from ai_git_inbox import state as rs
-from ai_git_inbox.address import Address
-from ai_git_inbox.envelope import Action, Envelope, SendRefused
+from ai_git_inbox.address import Address, parse_addresses
+from ai_git_inbox.envelope import Action, Envelope, Message, SendRefused, build_message, utcnow
 from ai_git_inbox.lifecycle import StepRefused
-from ai_git_inbox.ports import PortMissing, StoredMessage
+from ai_git_inbox.ports import PortMissing, Resolved, StoredMessage
+from ai_git_inbox.sender import SendOutcome
 from ai_git_inbox.store import addressed_to
 
 STEP_STATE = "state"
@@ -174,6 +182,83 @@ def hooks(app: Any) -> Hooks:
         task_steps=ports.task_steps or ProviderSteps(app),
         receipt_sink=ports.receipt_sink or StoreSink(app),
         after_receipts=ports.after_receipts or ClearNotices(app),
+    )
+
+
+class ParsedRecipients:
+    """The `--to` list as parsed."""
+
+    def resolve(self, to: str) -> Resolved:
+        return Resolved(parse_addresses(to))
+
+
+@dataclass(frozen=True)
+class BuiltMessages:
+    """`build_message` in the configured layout; no forwarded copies."""
+
+    app: Any
+
+    def build(self, **fields: Any) -> Message:
+        return build_message(layout=self.app.config.layout, **fields)
+
+    def copies(self, message: Message, forwards: Sequence[Any], landed: Any) -> list[Message]:
+        return []
+
+
+@dataclass(frozen=True)
+class StoreOutbox:
+    """The send journal in `state_dir`, and the git store's sender."""
+
+    app: Any
+
+    @property
+    def _sender(self) -> Any:
+        return self.app.store.sender
+
+    def withheld(self, message: Message) -> str | None:
+        refuse = self._sender.refuse
+        return None if refuse is None else refuse(message.text)
+
+    def queue(self, message: Message) -> None:
+        journal.queue_send(
+            self.app.config.state_path,
+            message_id=message.envelope.id,
+            path=message.path,
+            text=message.text,
+            at=rc.iso(utcnow()),
+        )
+
+    def remove(self, ids: set[str]) -> None:
+        journal.unqueue_send(self.app.config.state_path, ids)
+
+    def send(self, message: Message) -> SendOutcome:
+        return self._sender.send(message, now=self.app.store.now())
+
+    def verify_command(self, path: str) -> str:
+        return self._sender.verify_command(path)
+
+
+@dataclass(frozen=True)
+class SendHooks:
+    identities: Any
+    recipients: Any
+    messages: Any
+    actions_body: Any
+    send_guard: Any
+    outbox: Any
+
+
+def send_hooks(app: Any) -> SendHooks:
+    """The app's ports for a send, each unset one the package's own; `actions_body` and
+    `send_guard` stay None when unset."""
+    ports = app.ports
+    return SendHooks(
+        identities=ports.identities or PackageIdentities(app),
+        recipients=ports.recipients or ParsedRecipients(),
+        messages=ports.send_messages or BuiltMessages(app),
+        actions_body=ports.actions_body,
+        send_guard=ports.send_guard,
+        outbox=ports.outbox or StoreOutbox(app),
     )
 
 
