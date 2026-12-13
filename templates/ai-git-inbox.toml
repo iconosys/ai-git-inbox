@@ -25,6 +25,9 @@ broadcast_exempt_senders = []
 broadcast_window_s = 86400
 broadcast_max_per_window = 4
 send_lock_name = "ai-git-inbox-send"  # senders sharing a name on one checkout take turns
+read_git_timeout_s = 0              # bound on each git read; 0 uses send_git_timeout_s
+status_deadline_s = 0               # one deadline over a whole status read; 0 none
+find_also = []                      # local refs a lookup by id also searches, never fetched
 
 # Watcher-loop choices; the values shown are the defaults.
 fetch_also = []                     # e.g. ["refs/heads/main:refs/ai-git-inbox-read/main"]

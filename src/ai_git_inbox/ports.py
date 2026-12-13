@@ -211,6 +211,11 @@ class TakeEvidence(Protocol):
         """ "" when every extra fact a take needs holds, else the failing step's name."""
 
 
+class FetchRecord(Protocol):
+    def last_fetch_at(self) -> str:
+        """When this host's watcher last fetched the remote; "" when unknown."""
+
+
 @dataclass(frozen=True)
 class CommandResult:
     outcome: str
@@ -245,6 +250,7 @@ class Ports:
     people: PeopleDirectory | None = None
     notifiers: tuple[HumanNotifier, ...] = ()
     addressees: AddresseeCheck | None = None
+    fetches: FetchRecord | None = None
 
     def need(self, name: str) -> Any:
         value = getattr(self, name)
@@ -262,4 +268,5 @@ _PORT_NAMES = {
     "commands": "MachineCommandHandler",
     "people": "PeopleDirectory",
     "addressees": "AddresseeCheck",
+    "fetches": "FetchRecord",
 }

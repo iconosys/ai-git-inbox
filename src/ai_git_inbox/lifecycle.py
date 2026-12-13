@@ -8,6 +8,7 @@ the task store disagrees with the taker.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -231,14 +232,38 @@ def confirm(
 
 def status_view(store: MessageStore, message_id: str) -> StatusView:
     """Every recipient's row: the named addressees in `TO:` order, then the others by name."""
-    try:
-        stored: StoredMessage | None = store.get(message_id)
-    except NotFound:
-        stored = None
+    return status_views(store, [message_id])[message_id]
+
+
+def status_views(store: MessageStore, message_ids: Iterable[str]) -> dict[str, StatusView]:
+    """:func:`status_view` for each of `message_ids`. A store with `messages` and
+    `receipts_of` (the git store) reads every id in one pass over its refs."""
+    ids = list(dict.fromkeys(message_ids))
+    batched = hasattr(store, "messages") and hasattr(store, "receipts_of")
+    if batched:
+        messages = store.messages(ids)
+        receipts = store.receipts_of(ids)
+    else:
+        messages = {}
+        for message_id in ids:
+            try:
+                messages[message_id] = store.get(message_id)
+            except NotFound:
+                continue
+        receipts = {message_id: store.receipts(message_id) for message_id in ids}
+    return {
+        message_id: _status_view(message_id, messages.get(message_id), receipts[message_id])
+        for message_id in ids
+    }
+
+
+def _status_view(
+    message_id: str, stored: StoredMessage | None, found: list[rs.Found]
+) -> StatusView:
     to = stored.envelope.to if stored is not None else ()
     named = [str(a) for a in to if WILDCARD not in (a.slug, a.machine)]
     folded = rs.fold(
-        store.receipts(message_id),
+        found,
         addressed=named,
         sender_machine=_sender_machine(stored) if stored is not None else None,
     )

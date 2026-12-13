@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -73,6 +74,46 @@ def run_git(
         err=text(proc.stderr),
         raw=proc.stdout if isinstance(stdin, bytes) else b"",
     )
+
+
+class DeadlineExceeded(Exception):
+    """A read ran past the deadline :func:`deadline_runner` set, so its answer is unknown."""
+
+    def __init__(self, seconds: float) -> None:
+        self.seconds = seconds
+        super().__init__(f"deadline exceeded ({seconds:g}s)")
+
+
+def deadline_runner(runner: GitRunner, seconds: float) -> GitRunner:
+    """`runner` with one deadline, `seconds` from now, over every call it makes.
+
+    Each call is bounded by what is left of the deadline when its own bound is longer. A call
+    that starts after the deadline, or that returns past it, raises :class:`DeadlineExceeded`,
+    so a read never folds an answer that finished late.
+    """
+    deadline = time.monotonic() + seconds
+
+    def bounded(
+        args: list[str],
+        repo: Path,
+        stdin: str | bytes | None = None,
+        *,
+        timeout_s: float | None = None,
+    ) -> GitResult:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise DeadlineExceeded(seconds)
+        result = runner(
+            args,
+            repo,
+            stdin,
+            timeout_s=remaining if timeout_s is None else min(remaining, timeout_s),
+        )
+        if time.monotonic() >= deadline:
+            raise DeadlineExceeded(seconds)
+        return result
+
+    return bounded
 
 
 _URL_USERINFO = re.compile(r"(://)[^/@\s]+@")
