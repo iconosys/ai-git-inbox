@@ -221,7 +221,7 @@ class Ledger:
         lines = self._lines()
         view = LedgerView(lines=len(lines))
         for record in self._records(lines):
-            _fold(view, record, self.read_via)
+            fold(view, record, self.read_via)
         return view
 
     def sliced(self, names: Callable[[dict[str, Any]], bool]) -> list[dict[str, Any]]:
@@ -268,7 +268,9 @@ class Ledger:
             return True
 
 
-def _fold(view: LedgerView, record: dict[str, Any], read_via: str) -> None:
+def fold(view: LedgerView, record: dict[str, Any], read_via: str = "") -> None:
+    """Fold one ledger record into `view`, as `Ledger.read` folds each; for a caller that keeps
+    a view current across its own appends."""
     message_id = record["id"]
     outcome = str(record.get("outcome", ""))
     at = str(record.get("at", ""))

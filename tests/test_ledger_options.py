@@ -24,6 +24,8 @@ from ai_git_inbox.watch import (
     LEDGER_LOCK_TIMEOUT,
     Ledger,
     LedgerUnreadable,
+    LedgerView,
+    fold,
 )
 
 HOLD = """
@@ -303,3 +305,22 @@ def test_given_compaction_bounds_on_the_ledger_when_compact_names_none_then_they
 
     assert ledger.compact(retention_days=30, now=dt.datetime(2026, 12, 12, tzinfo=dt.UTC))
     assert [r["id"] for r in ledger.records()] == ["2026-01-01T0000Z-m-3", "2026-01-01T0000Z-m-4"]
+
+
+def test_given_records_folded_one_at_a_time_when_compared_then_the_view_is_the_ledgers(
+    ledger_path: Path,
+) -> None:
+    records = [
+        {"id": "m-1", "outcome": "written", "targets": ["alpha"], "blob": "b1", "pending": []},
+        {"id": "m-1", "slug": "alpha", "outcome": "delivered", "via": "read"},
+        {"id": "m-2", "outcome": "held", "held": ["beta"]},
+    ]
+    ledger = Ledger(ledger_path, read_via="read")
+    ledger.append(records)
+    view = LedgerView(lines=len(records))
+
+    for record in records:
+        fold(view, record, "read")
+
+    assert view == ledger.read()
+    assert view.read_claims == {("m-1", "alpha")}
