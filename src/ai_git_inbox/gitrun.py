@@ -6,9 +6,12 @@ folded to LF and undecodable bytes replaced, so a peer's message cannot make the
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
+import signal
 import subprocess
+import sys
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -51,29 +54,78 @@ def run_git(
 ) -> GitResult:
     env = {**os.environ, **(extra_env or {}), **NON_INTERACTIVE_GIT_ENV}
     try:
-        proc = subprocess.run(  # noqa: S603 - fixed argv, no shell
+        proc = subprocess.Popen(  # noqa: S603 - fixed argv, no shell
             ["git", *args],
             cwd=str(repo),
-            input=stdin.encode("utf-8") if isinstance(stdin, str) else stdin,
-            capture_output=True,
-            timeout=DEFAULT_GIT_TIMEOUT_S if timeout_s is None else timeout_s,
+            stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             env=env,
-            check=False,
+            **_OWN_GROUP,
         )
-    except subprocess.TimeoutExpired:
-        return GitResult(rc=TIMEOUT_RC, err=f"git {args[0]} timed out")
     except OSError as exc:
         return GitResult(rc=127, err=f"{type(exc).__name__}: {exc.strerror or exc}")
+    try:
+        stdout, stderr = proc.communicate(
+            input=stdin.encode("utf-8") if isinstance(stdin, str) else stdin,
+            timeout=DEFAULT_GIT_TIMEOUT_S if timeout_s is None else timeout_s,
+        )
+    except subprocess.TimeoutExpired:
+        _kill_tree(proc)
+        return GitResult(rc=TIMEOUT_RC, err=f"git {args[0]} timed out")
+    except BaseException:
+        _kill_tree(proc)
+        raise
 
     def text(raw: bytes) -> str:
         return raw.decode("utf-8", errors="replace").replace("\r\n", "\n")
 
     return GitResult(
         rc=proc.returncode,
-        out=text(proc.stdout).strip(),
-        err=text(proc.stderr),
-        raw=proc.stdout if isinstance(stdin, bytes) else b"",
+        out=text(stdout).strip(),
+        err=text(stderr),
+        raw=stdout if isinstance(stdin, bytes) else b"",
     )
+
+
+#: Git runs in its own process group (POSIX session, Windows process group), so a timeout can
+#: stop every process it started, helpers and hooks included, not only git itself.
+_OWN_GROUP: dict = (
+    {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    if sys.platform == "win32"
+    else {"start_new_session": True}
+)
+#: How long a killed git's pipes are waited on before the call returns without them.
+KILL_GRACE_S = 2.0
+
+
+def _kill_tree(proc: subprocess.Popen) -> None:
+    """Stop `proc` and everything it started, then reap it; never waits past KILL_GRACE_S.
+
+    A timeout that killed only git left a helper or a hook it started holding the output
+    pipes, so reading them waited for that process to finish (on Windows, where killing a
+    process never kills its children, a read ran past its bound by that process's whole run).
+    """
+    try:
+        if sys.platform == "win32":
+            subprocess.run(  # noqa: S603, S607 - fixed argv, no shell
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=KILL_GRACE_S,
+                check=False,
+            )
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    with contextlib.suppress(OSError):
+        proc.kill()
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        if stream is not None:
+            with contextlib.suppress(OSError):
+                stream.close()
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=KILL_GRACE_S)
 
 
 class DeadlineExceeded(Exception):
