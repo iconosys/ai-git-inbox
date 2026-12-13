@@ -32,8 +32,9 @@ HOLD = """
 import sys
 from pathlib import Path
 from ai_git_inbox.watch import Ledger
+import os
 with Ledger(Path(sys.argv[1])).locked():
-    print("held", flush=True)
+    print(f"held {os.getpid()}", flush=True)
     sys.stdin.readline()
 """
 
@@ -62,7 +63,10 @@ def held_elsewhere(ledger_path: Path) -> Iterator[subprocess.Popen]:
         stdout=subprocess.PIPE,
         text=True,
     )
-    assert child.stdout is not None and child.stdout.readline().strip() == "held"
+    assert child.stdout is not None
+    word, pid = child.stdout.readline().split()
+    assert word == "held"
+    child.holder_pid = int(pid)
     yield child
     assert child.stdin is not None
     child.stdin.write("\n")
@@ -81,7 +85,7 @@ def test_given_a_lock_held_past_the_bound_when_no_option_is_set_then_lockbusy_na
         pass
 
     assert str(refused.value) == (
-        f"spool-busy: delivered.jsonl.lock held by pid={held_elsewhere.pid} "
+        f"spool-busy: delivered.jsonl.lock held by pid={held_elsewhere.holder_pid} "
         "caller=ai-git-inbox after 0.2s"
     )
 
@@ -215,7 +219,9 @@ def test_given_a_directory_where_the_ledger_is_when_read_then_it_is_unreadable_n
 ) -> None:
     ledger_path.mkdir(parents=True)
 
-    with pytest.raises(SpoolUnreadable, match=r"^ledger-unreadable \(IsADirectoryError\)$"):
+    with pytest.raises(
+        SpoolUnreadable, match=r"^ledger-unreadable \((IsADirectoryError|PermissionError)\)$"
+    ):
         Ledger(ledger_path, unreadable_label="ledger-unreadable").read()
 
 

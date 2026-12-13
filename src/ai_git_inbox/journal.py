@@ -165,6 +165,7 @@ class Spool:
             else:
                 self._wait(fd, wait_s, busy)
             if self.note_holder is not None:
+                os.lseek(fd, 0, os.SEEK_SET)
                 self.note_holder(fd)
             else:
                 _write_holder(fd, f"pid={os.getpid()} caller={holder or self.holder}\n")
