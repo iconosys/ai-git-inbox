@@ -85,6 +85,18 @@ its fallback (`delivery_strict`, `delivery_default`), delivering an over-cap bod
 `write_status`; the poll report's `held` list and `Watcher.status()` carry them).
 `templates/ai-git-inbox.toml` lists each key with its default.
 
+A tool that runs its own loop over the same `delivered.jsonl` can open it as `watch.Ledger` with
+its own choices instead of writing a second ledger reader. By default a lock wait lasts 10 s and
+then raises `LockBusy` naming the holder. `lock_wait_s`, `deadline` and `locked(blocking=False)`
+change the wait (`math.inf` waits until the lock is free). A `lock_order` hook tries the lock once
+while the tool holds a lock that must come after it, and `busy_error` builds the error a refused
+wait raises from the lock file and a reason (`ledger-busy`, `ledger-lock-timeout`,
+`ledger-deadline` or the hook's word). `unreadable` and `unreadable_label` name the error a damaged
+ledger raises and its words. `lock_reads` makes `read`, `records` and `sliced` take the lock, and
+`read_snapshot` never takes it. `note_holder`, `fsync` and `mode` replace the lock file's holder
+line, the fsync call and the file's permission bits. `compact_above` and `compact_keep` set the
+compaction bounds `compact()` uses when the call names none.
+
 The plugin's hook prints a session's notices (`ai-git-inbox notices`). Then:
 
 ```sh

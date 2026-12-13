@@ -10,7 +10,9 @@ corrupt middle line.
 The lock is an exclusive `flock` on `<spool>.lock`, or a one-byte `msvcrt` lock where there is no
 `fcntl` (Windows), taken past the holder line so a waiter can still read it. The holder writes
 `pid=<pid> caller=<holder>` into the lock file, so a caller still waiting past its bound is
-refused with `LockBusy` naming who holds it.
+refused with `LockBusy` naming who holds it. A host that keeps its own holder line, its own
+refusal type or its own fsync passes `note_holder`, `busy` or `fsync`; an infinite wait blocks in
+the lock call rather than polling.
 """
 
 from __future__ import annotations
@@ -18,10 +20,11 @@ from __future__ import annotations
 import contextlib
 import errno
 import json
+import math
 import os
 import tempfile
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -68,6 +71,10 @@ def _try_lock(fd: int) -> bool:
             return False
         raise
     return True
+
+
+def _lock_blocking(fd: int) -> None:
+    _fcntl.flock(fd, _fcntl.LOCK_EX)
 
 
 def _unlock(fd: int) -> None:
@@ -118,17 +125,34 @@ class Spool:
     lock_timeout_s: float | None = None
     holder: str = DEFAULT_HOLDER
     busy_label: str = "spool-busy"
+    #: Called with the held lock's descriptor in place of writing `pid=<pid> caller=<holder>`;
+    #: the line it writes is left in place when the lock is released.
+    note_holder: Callable[[int], None] | None = None
+    #: Called in place of `os.fsync`.
+    fsync: Callable[[int], None] | None = None
+    #: The error a strict load raises, and the words before its `(<detail>)`; empty words read
+    #: `<path> unreadable`.
+    unreadable: type[SpoolUnreadable] = SpoolUnreadable
+    unreadable_label: str = ""
+    #: Permission bits an append sets on the file; None leaves them as created.
+    mode: int | None = None
 
     @property
     def lock_path(self) -> Path:
         return self.path.with_name(self.path.name + ".lock")
 
     @contextlib.contextmanager
-    def locked(self, wait_s: float | None = None, *, holder: str | None = None) -> Iterator[None]:
+    def locked(
+        self,
+        wait_s: float | None = None,
+        *,
+        holder: str | None = None,
+        busy: Callable[[Path], BaseException] | None = None,
+    ) -> Iterator[None]:
         """Hold the lock, waiting at most `wait_s`, else `lock_timeout_s`, else 10 s.
 
-        Past that bound it raises `LockBusy`: `<busy_label>: <lock file> held by <holder> after
-        <wait>s`.
+        Past that bound it raises `busy(<lock file>)`, else `LockBusy`: `<busy_label>: <lock
+        file> held by <holder> after <wait>s`. A wait of 0 tries once; an infinite one blocks.
         """
         self.path.parent.mkdir(parents=True, exist_ok=True)
         if wait_s is None:
@@ -136,23 +160,64 @@ class Spool:
         lock_path = self.lock_path
         fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
         try:
-            deadline = time.monotonic() + max(0.0, wait_s)
-            while not _try_lock(fd):
-                left = deadline - time.monotonic()
-                if left <= 0:
-                    raise LockBusy(
-                        f"{self.busy_label}: {lock_path.name} held by {lock_holder(lock_path)} "
-                        f"after {wait_s:g}s"
-                    )
-                time.sleep(min(_LOCK_POLL_S, left))
-            _write_holder(fd, f"pid={os.getpid()} caller={holder or self.holder}\n")
+            if math.isinf(wait_s) and _fcntl is not None:
+                _lock_blocking(fd)
+            else:
+                self._wait(fd, wait_s, busy)
+            if self.note_holder is not None:
+                self.note_holder(fd)
+            else:
+                _write_holder(fd, f"pid={os.getpid()} caller={holder or self.holder}\n")
             try:
                 yield
             finally:
-                _write_holder(fd, "")
+                if self.note_holder is None:
+                    _write_holder(fd, "")
                 _unlock(fd)
         finally:
             os.close(fd)
+
+    def _wait(self, fd: int, wait_s: float, busy: Callable[[Path], BaseException] | None) -> None:
+        deadline = time.monotonic() + max(0.0, wait_s)
+        while not _try_lock(fd):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                if busy is not None:
+                    raise busy(self.lock_path)
+                raise LockBusy(
+                    f"{self.busy_label}: {self.lock_path.name} held by "
+                    f"{lock_holder(self.lock_path)} after {wait_s:g}s"
+                )
+            time.sleep(min(_LOCK_POLL_S, left))
+
+    def _fsync(self, fd: int) -> None:
+        (self.fsync or os.fsync)(fd)
+
+    def _unreadable(self, detail: str) -> SpoolUnreadable:
+        return self.unreadable(f"{self.unreadable_label or f'{self.path} unreadable'} ({detail})")
+
+    def read_lines(self, *, strict: bool = False) -> list[bytes]:
+        """The file's lines, unparsed; [] when it is absent. `strict` as :meth:`load`."""
+        try:
+            return self.path.read_bytes().splitlines()
+        except FileNotFoundError:
+            return []
+        except OSError as exc:
+            if not strict:
+                raise
+            raise self._unreadable(type(exc).__name__) from exc
+
+    def iter_records(self, lines: list[bytes], *, strict: bool = False) -> Iterator[dict[str, Any]]:
+        """Each line's record, parsed as it is reached, so a caller need not hold them all."""
+        for number, line in enumerate(lines, start=1):
+            try:
+                record = json.loads(line.decode("utf-8"))
+            except ValueError:
+                record = None
+            if isinstance(record, dict):
+                yield record
+            elif strict and number < len(lines):
+                raise self._unreadable(f"line {number} is not JSON")
 
     def load(self, *, strict: bool = False) -> list[dict[str, Any]]:
         """Every record in order. Lenient by default: an unreadable line is skipped.
@@ -161,25 +226,7 @@ class Spool:
         line that is not a JSON object, and for a file it cannot read: a reader that would
         rebuild its state from a partial fold must stop instead.
         """
-        try:
-            lines = self.path.read_bytes().splitlines()
-        except FileNotFoundError:
-            return []
-        except OSError as exc:
-            if not strict:
-                raise
-            raise SpoolUnreadable(f"{self.path} unreadable ({type(exc).__name__})") from exc
-        records = []
-        for number, line in enumerate(lines, start=1):
-            try:
-                record = json.loads(line.decode("utf-8"))
-            except ValueError:
-                record = None
-            if isinstance(record, dict):
-                records.append(record)
-            elif strict and number < len(lines):
-                raise SpoolUnreadable(f"{self.path} unreadable (line {number} is not JSON)")
-        return records
+        return list(self.iter_records(self.read_lines(strict=strict), strict=strict))
 
     def save(self, records: Iterable[dict[str, Any]]) -> None:
         """Atomic, fsynced rewrite into a 0600 file; a crash leaves the previous file."""
@@ -190,7 +237,7 @@ class Spool:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write(payload)
                 handle.flush()
-                os.fsync(handle.fileno())
+                self._fsync(handle.fileno())
             os.replace(tmp, self.path)
         except BaseException:
             with contextlib.suppress(OSError):
@@ -205,7 +252,9 @@ class Spool:
         with open(self.path, "a", encoding="utf-8") as handle:
             handle.write(payload)
             handle.flush()
-            os.fsync(handle.fileno())
+            self._fsync(handle.fileno())
+        if self.mode is not None:
+            os.chmod(self.path, self.mode)
 
     def _drop_torn_tail(self) -> None:
         try:

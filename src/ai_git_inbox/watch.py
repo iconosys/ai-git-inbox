@@ -15,6 +15,12 @@ admits: a host-wide command needs a sender to answer for it.
 The ledger is read strictly: only a torn last line is skipped, and any other unreadable line
 raises :class:`LedgerUnreadable`, because a partial fold would deliver everything again. Past
 `ledger_compact_above` lines it is compacted without changing its fold.
+
+A host that runs its own loop over the same ledger configures :class:`Ledger` rather than
+rewriting it: how long a lock wait may last (`lock_wait_s`, `deadline`, `blocking=False`), a
+`lock_order` hook that refuses to wait while the host holds a lock that must come after this
+one, the error a refused wait raises (`busy_error`), the unreadable error and its words, whether
+reads take the lock (`lock_reads`), and the holder line, fsync and file mode of its spool.
 """
 
 from __future__ import annotations
@@ -25,6 +31,7 @@ import hashlib
 import json
 import os
 import threading
+import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -69,6 +76,13 @@ STATUS_NAME = "status.json"
 PENDING_CLOCK_SENT = "sent"
 OVERSIZE_DELIVER = "deliver"
 LedgerUnreadable = SpoolUnreadable
+#: The reason a refused ledger wait passes to `busy_error`: `blocking=False` met a held lock, a
+#: `wait_s` or `lock_wait_s` bound ran out, or the ledger's `deadline` passed.
+LEDGER_BUSY = "ledger-busy"
+LEDGER_LOCK_TIMEOUT = "ledger-lock-timeout"
+LEDGER_DEADLINE = "ledger-deadline"
+DEFAULT_COMPACT_ABOVE = 10_000
+DEFAULT_COMPACT_KEEP = 5_000
 _SENT_FORMATS = (SENT_FORMAT, "%Y-%m-%dT%H:%MZ", "%Y-%m-%dT%H:%M:%SZ")
 _ledger_holds = threading.local()
 
@@ -107,53 +121,141 @@ class Ledger:
     path: Path
     #: The `via` a `delivered` record carries when a read, not a take, claimed it.
     read_via: str = ""
+    #: The wait for a held lock when `locked` names none: None is the spool's 10 s, `math.inf`
+    #: waits until it is free.
+    lock_wait_s: float | None = None
+    #: A `time.monotonic()` moment past which a held lock is given up (`LEDGER_DEADLINE`).
+    deadline: float | None = None
+    #: Asked before a wait for a lock this thread does not hold: a non-empty reason means the
+    #: caller holds a lock that comes after this one, so the lock is tried once, never waited
+    #: for, and a refusal carries that reason.
+    lock_order: Callable[[], str] | None = None
+    #: Builds the error a refused wait raises from `(lock file, reason)`; None raises the
+    #: spool's `LockBusy`.
+    busy_error: Callable[[Path, str], BaseException] | None = None
+    unreadable: type[SpoolUnreadable] = LedgerUnreadable
+    #: The words before `(<detail>)` in an unreadable error; empty reads `<path> unreadable`.
+    unreadable_label: str = ""
+    #: Take the lock for `read`, `records` and `sliced`; `read_snapshot` never takes it.
+    lock_reads: bool = False
+    note_holder: Callable[[int], None] | None = None
+    fsync: Callable[[int], None] | None = None
+    mode: int | None = None
+    compact_above: int = DEFAULT_COMPACT_ABOVE
+    compact_keep: int = DEFAULT_COMPACT_KEEP
 
     @property
     def spool(self) -> Spool:
-        return Spool(self.path)
+        return Spool(
+            self.path,
+            note_holder=self.note_holder,
+            fsync=self.fsync,
+            unreadable=self.unreadable,
+            unreadable_label=self.unreadable_label,
+            mode=self.mode,
+        )
 
     @contextlib.contextmanager
-    def locked(self, wait_s: float | None = None) -> Iterator[None]:
-        """The ledger's flock; re-entrant on this thread, so an append inside a hold reuses it."""
+    def locked(self, wait_s: float | None = None, *, blocking: bool = True) -> Iterator[None]:
+        """The ledger's flock; re-entrant on this thread, so an append inside a hold reuses it.
+
+        A `lock_order` reason or `blocking=False` tries the lock once; else it waits `wait_s`,
+        else until `deadline`, else `lock_wait_s`. A refusal raises `busy_error(lock, reason)`.
+        """
         key = str(self.path.resolve())
         held = getattr(_ledger_holds, "paths", frozenset())
         if key in held:
             yield
             return
-        with self.spool.locked(wait_s):
+        wait, reason = self._wait(wait_s, blocking)
+        make = self.busy_error
+
+        def busy(lock: Path) -> BaseException:
+            assert make is not None
+            return make(lock, reason)
+
+        with self.spool.locked(wait, busy=busy if make is not None else None):
             _ledger_holds.paths = held | {key}
             try:
                 yield
             finally:
                 _ledger_holds.paths = held
 
+    def _wait(self, wait_s: float | None, blocking: bool) -> tuple[float | None, str]:
+        order = self.lock_order() if self.lock_order is not None else ""
+        if order:
+            return 0.0, order
+        if not blocking:
+            return 0.0, LEDGER_BUSY
+        if wait_s is not None:
+            return wait_s, LEDGER_LOCK_TIMEOUT
+        if self.deadline is not None:
+            return max(0.0, self.deadline - time.monotonic()), LEDGER_DEADLINE
+        return self.lock_wait_s, LEDGER_LOCK_TIMEOUT
+
+    def _maybe_locked(self) -> contextlib.AbstractContextManager[None]:
+        return self.locked() if self.lock_reads else contextlib.nullcontext()
+
+    def _records(self, lines: list[bytes]) -> Iterator[dict[str, Any]]:
+        spool = self.spool
+        for number, record in enumerate(spool.iter_records(lines, strict=True), start=1):
+            if not isinstance(record.get("id"), str) or not record["id"]:
+                raise spool._unreadable(f"line {number} has no id")
+            yield record
+
+    def _lines(self) -> list[bytes]:
+        return self.spool.read_lines(strict=True)
+
     def records(self) -> list[dict[str, Any]]:
         """Every record; raises :class:`LedgerUnreadable` for any bad line but a torn tail."""
-        records = self.spool.load(strict=True)
-        for number, record in enumerate(records, start=1):
-            if not isinstance(record.get("id"), str) or not record["id"]:
-                raise LedgerUnreadable(f"{self.path} unreadable (line {number} has no id)")
-        return records
+        with self._maybe_locked():
+            return list(self._records(self._lines()))
 
     def read(self) -> LedgerView:
-        records = self.records()
-        view = LedgerView(lines=len(records))
-        for record in records:
+        with self._maybe_locked():
+            return self.read_snapshot()
+
+    def read_snapshot(self) -> LedgerView:
+        """The fold without the lock: appends write whole lines and a compaction swaps the
+        file, so a reader sees a fold it could have seen under the lock, a moment earlier."""
+        lines = self._lines()
+        view = LedgerView(lines=len(lines))
+        for record in self._records(lines):
             _fold(view, record, self.read_via)
         return view
 
+    def sliced(self, names: Callable[[dict[str, Any]], bool]) -> list[dict[str, Any]]:
+        """Every record of an id some record `names`, in order. Two streamed passes over one read
+        of the lines, so the whole parsed ledger is never held at once."""
+        with self._maybe_locked():
+            lines = self._lines()
+            ids = {record["id"] for record in self._records(lines) if names(record)}
+            return [record for record in self._records(lines) if record["id"] in ids]
+
     def append(self, records: list[dict[str, Any]]) -> None:
         """Under the lock, so a compaction's rewrite never drops a record appended meanwhile."""
+        if not records:
+            return
         with self.locked():
             self.spool.append(records)
 
-    def compact(self, *, above: int, keep: int, retention_days: int, now: dt.datetime) -> bool:
-        """Past `above` records keep the newest `keep`, every record newer than
-        `retention_days` and every record of an id with no sender stamp (the sender never ages
-        such a message out), then drop each repeat that is neither the first nor the last copy.
-        The fold is unchanged. True when it rewrote the file."""
+    def compact(
+        self,
+        *,
+        retention_days: int,
+        now: dt.datetime,
+        above: int | None = None,
+        keep: int | None = None,
+    ) -> bool:
+        """Past `above` (else `compact_above`) records keep the newest `keep` (else
+        `compact_keep`), every record newer than `retention_days` and every record of an id
+        with no sender stamp (the sender never ages such a message out), then drop each repeat
+        that is neither the first nor the last copy. The fold is unchanged. True when it
+        rewrote the file."""
+        above = self.compact_above if above is None else above
+        keep = self.compact_keep if keep is None else keep
         with self.locked():
-            records = self.records()
+            records = list(self._records(self._lines()))
             if len(records) <= above:
                 return False
             horizon = now - dt.timedelta(days=retention_days)
