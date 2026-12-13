@@ -47,6 +47,7 @@ from ai_git_inbox.ports import (
     STATE_SENT,
     STATE_UNSENT,
     ActionRefused,
+    ListingUnreadable,
     Ports,
     StoreReadError,
 )
@@ -902,7 +903,32 @@ def _git_inbox_match_line(machine: str, result: Any) -> str:
     return line + (f"\n  ({result.reason})" if result.reason else "")
 
 
+def _git_inbox_inbox(app: App, args: argparse.Namespace, listing: Any) -> int:
+    """The `InboxListing`'s rows the `git-inbox` CLI's way: one indented list, or one line per
+    row."""
+    try:
+        rows = listing.rows()
+    except SendRefused as exc:
+        return _refuse(args, exc.reason, exc.detail)
+    except ListingUnreadable as exc:
+        _emit(
+            args,
+            {"ok": False, "error": str(exc)},
+            f"git-inbox: inbox unreadable ({exc}); listing nothing",
+            error=True,
+        )
+        return EXIT_FAILED
+    if args.json:
+        print(json.dumps(rows, indent=2, sort_keys=True))
+    else:
+        for row in rows:
+            print(f"{row['state']:9}  {row['id']}  {row['location']}")
+    return EXIT_OK
+
+
 def inbox_command(app: App, args: argparse.Namespace) -> int:
+    if _git_inbox(args) and app.ports.listing is not None:
+        return _git_inbox_inbox(app, args, app.ports.listing)
     me = _me_or_refuse(app, args)
     if isinstance(me, int):
         return me
@@ -1017,7 +1043,55 @@ def _status(app: App, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _read_records(outcomes: Sequence[Any]) -> list[dict[str, Any]]:
+    return [
+        {
+            "id": o.message_id or o.requested,
+            "ok": o.ok,
+            "refused": o.refused or None,
+            "detail": o.detail or None,
+            "already_marked": o.already_marked,
+            "has_actions": o.has_actions,
+            "text": o.text if o.ok else None,
+        }
+        for o in outcomes
+    ]
+
+
+def _git_inbox_read(app: App, args: argparse.Namespace, reads: Any) -> int:
+    """The `Reads` steps in the `git-inbox` CLI's order: who reads, the outcomes, then each text
+    printed while the reads are held for recording, then what records them."""
+    verb = getattr(args, "command", None) or args.verb
+    try:
+        reads.me()
+    except lifecycle.StepRefused as exc:
+        return _step_refused(args, verb, exc)
+    outcomes = reads.read(list(args.message_ids))
+    restricted = reads.restricted(outcomes)
+    if restricted is not None:
+        return EXIT_OK if restricted else EXIT_STEP_REFUSED
+    try:
+        with reads.printing(outcomes):
+            if args.json:
+                print(json.dumps(_read_records(outcomes), indent=2, sort_keys=True), flush=True)
+            else:
+                for outcome in outcomes:
+                    if outcome.ok:
+                        print(reads.render(outcome), flush=True)
+                    else:
+                        print(
+                            f"git-inbox: {verb} refused at {outcome.refused}: {outcome.detail}",
+                            file=sys.stderr,
+                        )
+    except lifecycle.StepRefused as exc:
+        print(f"git-inbox: {verb} refused at {exc.step}: {exc.detail}", file=sys.stderr)
+        return EXIT_STEP_REFUSED
+    return reads.after(outcomes)
+
+
 def read_command(app: App, args: argparse.Namespace) -> int:
+    if _git_inbox(args) and app.ports.reads is not None:
+        return _git_inbox_read(app, args, app.ports.reads)
     me = _me_or_refuse(app, args)
     if isinstance(me, int):
         return me

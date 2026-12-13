@@ -7,6 +7,7 @@ the port, before any write. A default that refuses a capability refuses before a
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -291,6 +292,40 @@ class Outbox(Protocol):
     def verify_command(self, path: str) -> str: ...
 
 
+class Reads(Protocol):
+    """The host steps of a `git-inbox` dialect read, in the order they run."""
+
+    def me(self) -> str:
+        """The reading session's name; raises `StepRefused` at `recipient` when unknown."""
+
+    def read(self, message_ids: Sequence[str]) -> list[Any]:
+        """One result per id, in order, each with `requested`, `message_id`, `text`,
+        `refused` and `detail` (empty when read), `ok`, `already_marked` and `has_actions`."""
+
+    def restricted(self, outcomes: Sequence[Any]) -> bool | None:
+        """None to print; else the read was handled elsewhere, and whether it succeeded."""
+
+    def printing(self, outcomes: Sequence[Any]) -> AbstractContextManager[Any]:
+        """Held while the texts print, so a read is recorded before its body is shown; raises
+        `StepRefused` naming the step that could not record."""
+
+    def render(self, outcome: Any) -> str:
+        """The text printed for a read outcome."""
+
+    def after(self, outcomes: Sequence[Any]) -> int:
+        """Record the reads once every text printed; the verb's exit status."""
+
+
+class ListingUnreadable(Exception):
+    """The record a `git-inbox` dialect inbox lists from cannot be read."""
+
+
+class InboxListing(Protocol):
+    def rows(self) -> list[Mapping[str, Any]]:
+        """This session's messages, each with `id`, `state` and `location`; raises
+        `SendRefused` when the session is unknown, `ListingUnreadable` when nothing can list."""
+
+
 class TakeEvidence(Protocol):
     def prove(self, envelope: Envelope, taker: str) -> str:
         """ "" when every extra fact a take needs holds, else the failing step's name."""
@@ -410,6 +445,8 @@ class Ports:
     actions_body: ActionsBody | None = None
     send_guard: SendGuard | None = None
     outbox: Outbox | None = None
+    reads: Reads | None = None
+    listing: InboxListing | None = None
 
     def need(self, name: str) -> Any:
         value = getattr(self, name)
@@ -438,4 +475,6 @@ _PORT_NAMES = {
     "actions_body": "ActionsBody",
     "send_guard": "SendGuard",
     "outbox": "Outbox",
+    "reads": "Reads",
+    "listing": "InboxListing",
 }

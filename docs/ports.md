@@ -34,6 +34,8 @@ adapter can replace this way are `actions`, `evidence`, `commands`, `hold`, `ses
 | `ActionsBody` | in that send: the `--action` entries' actions, the body with their section, and the actions note; raises `ActionRefused` | the `ActionProvider`'s check, body unchanged |
 | `SendGuard` | in that send, past a dry run: why it may not go out | none |
 | `Outbox` | in that send: the refusal of a message's text, the send journal and the push | the journal in `state_dir` and the git store's sender |
+| `Reads` | in the `git-inbox` dialect's read: the reader, each id's outcome, a read handled elsewhere, recording before the texts print, each text, and recording after | none: the package's read |
+| `InboxListing` | in the `git-inbox` dialect's inbox: this session's rows (`id`, `state`, `location`) | none: the package's inbox |
 | `ReadStates` | a recipient's state behind what its receipts fold to | the folded state |
 | `TaskSteps` | the task-store steps of a take, settle or confirm, and each receipt's evidence | the `ActionProvider` and `TakeEvidence` |
 | `ReceiptSink` | commits a verb's receipts in one commit, and names the ref they land on | the git store's writer on `<inbox_ref_prefix><host>` |
