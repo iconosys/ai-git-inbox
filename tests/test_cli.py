@@ -54,6 +54,15 @@ def _send(capsys, repo, env, *extra: str, to: str = BETA) -> tuple[int, dict]:
     return code, _json(out or err)
 
 
+def _read_error(path: Path) -> str:
+    """The text reading the absent `path` raises, as this OS words it."""
+    try:
+        path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return str(exc)
+    raise AssertionError(f"{path} exists")
+
+
 def _refs(remote: Path) -> str:
     return git(remote, "for-each-ref", "refs/heads/ai-git-inbox/")
 
@@ -790,3 +799,140 @@ def test_given_an_unread_message_or_a_blank_reason_when_settled_then_it_exits_7_
 def test_given_the_git_inbox_dialect_when_help_runs_then_the_program_is_git_inbox(capsys, clone_a):
     assert cli.main(["--repo", str(clone_a), "--help"], env=GIT_INBOX) == 0
     assert capsys.readouterr().out.startswith("usage: git-inbox ")
+
+
+def test_given_git_inbox_and_an_unreadable_body_file_when_sending_then_exit_5_in_its_words(
+    capsys, clone_a, remote, tmp_path
+):
+    body = tmp_path / "absent.md"
+    detail = f"body-file-unreadable: {body}: {_read_error(body)}"
+    env = _env(tmp_path, HOST_A, "example-alpha", **GIT_INBOX)
+    argv = ("send", "--to", BETA, "--re", "hi", "--body-file", str(body))
+    code, out, err = run(capsys, clone_a, env, *argv, "--json")
+    assert (code, err) == (5, "")
+    assert json.loads(out) == {"sent": False, "refused": "body-file-unreadable", "detail": detail}
+    code, out, err = run(capsys, clone_a, env, *argv)
+    assert (code, out) == (5, "")
+    assert err == f"git-inbox: refused (body-file-unreadable): {detail}\n"
+    assert _refs(remote) == ""
+
+
+def test_given_git_inbox_and_a_wildcard_with_no_reason_when_sending_then_exit_5_unwritten(
+    capsys, clone_a, remote, tmp_path
+):
+    code, out, _ = run(
+        capsys,
+        clone_a,
+        _broadcast_env(tmp_path, **GIT_INBOX),
+        "send",
+        "--to",
+        f"*@{HOST_B}",
+        "--re",
+        "hi",
+        "--body",
+        "b",
+        "--json",
+    )
+    record = json.loads(out)
+    assert (code, record["sent"], record["refused"]) == (5, False, "broadcast-needs-reason")
+    assert record["detail"].startswith("broadcast-needs-reason: address the sessions")
+    assert _refs(remote) == ""
+
+
+def test_given_the_git_inbox_dialect_when_an_action_does_not_parse_then_it_refuses_5_as_bad_action(
+    capsys, clone_a, tmp_path
+):
+    env = _env(tmp_path, HOST_A, "example-alpha", **GIT_INBOX)
+    code, out, _ = run(
+        capsys, clone_a, env, "send", "--to", BETA, "--re", "hi", "--body", "b",
+        "--action", "no-repo", "--json",
+    )  # fmt: skip
+    assert (code, json.loads(out)) == (
+        5,
+        {
+            "sent": False,
+            "refused": "bad-action",
+            "detail": "bad-action: malformed:actions: 'no-repo' is not <task-id>@<repo>",
+        },
+    )
+
+
+@pytest.mark.parametrize("verb", ["take", "settle", "confirm"])
+def test_given_git_inbox_and_no_message_when_a_verb_runs_then_it_names_the_refs_and_fetch(
+    capsys, clone_a, tmp_path, verb
+):
+    env = _env(tmp_path, HOST_A, "example-alpha", **GIT_INBOX)
+    code, out, _ = run(capsys, clone_a, env, verb, "no-such-id", "--json")
+    assert (code, json.loads(out)["detail"]) == (
+        7,
+        "no-such-id is on no fetched refs/ai-git-inbox/* tip",
+    )
+    git(clone_a, "remote", "set-url", "origin", str(tmp_path / "gone.git"))
+    code, _, err = run(capsys, clone_a, env, verb, "no-such-id")
+    assert code == 7
+    assert err.startswith(
+        f"git-inbox: {verb} refused at message: no-such-id is on no fetched "
+        "refs/ai-git-inbox/* tip; fetch failed (fatal: '"
+    )
+    assert " ... fatal: Could not read from remote repository. ... " in err
+
+
+def test_given_git_inbox_and_a_failed_fetch_when_status_runs_then_it_names_the_notifier(
+    capsys, clone_a, tmp_path
+):
+    env = _env(tmp_path, HOST_A, "example-alpha", **GIT_INBOX)
+    git(clone_a, "remote", "set-url", "origin", str(tmp_path / "gone.git"))
+    code, out, _ = run(capsys, clone_a, env, "status", "no-such-id", "--json")
+    assert code == 0 and json.loads(out)["fetch"].startswith("fetch failed (fatal: '")
+    code, out, _ = run(capsys, clone_a, env, "status", "no-such-id")
+    assert code == 0
+    assert out.splitlines()[1].startswith("  (fetch failed (fatal: '")
+    assert out.splitlines()[1].endswith("; the notifier last fetched at unknown)")
+
+
+def test_given_git_inbox_and_an_unreadable_file_when_parsed_then_one_error_exit_1(
+    capsys, clone_a, tmp_path
+):
+    good = clone_a / "msg.md"
+    good.write_text(MESSAGE)
+    absent = tmp_path / "absent.md"
+    code, out, _ = run(capsys, clone_a, GIT_INBOX, "parse", str(good), str(absent), "--json")
+    assert (code, json.loads(out)) == (1, {"error": _read_error(absent)})
+
+
+def test_given_git_inbox_and_a_file_over_max_bytes_when_parsed_then_it_is_refused(capsys, clone_a):
+    file = clone_a / "msg.md"
+    file.write_text(MESSAGE)
+    env = {**GIT_INBOX, "AI_GIT_INBOX_MAX_BYTES": "3"}
+    code, out, _ = run(capsys, clone_a, env, "parse", str(file), "--json")
+    [record] = json.loads(out)
+    assert code == 1 and record["refused"] == "oversize"
+
+
+def test_given_git_inbox_when_parsing_the_inbox_source_then_tracking_refs_are_read_unfetched(
+    capsys, clone_a, clone_b, tmp_path
+):
+    env_a = _env(tmp_path, HOST_A, "example-alpha")
+    _send(capsys, clone_a, env_a)
+    _send(capsys, clone_a, env_a, to=f"example-gamma@{HOST_B}")
+    argv = ("parse", "--source", "ai-git-inbox", "--json")
+    code, out, err = run(capsys, clone_b, GIT_INBOX, *argv)
+    assert (code, json.loads(out)) == (
+        1,
+        {"error": "no fetched ai-git-inbox ref under refs/remotes/; run git fetch first"},
+    )
+    git(clone_b, "fetch", "-q", "origin")
+    code, out, _ = run(capsys, clone_b, GIT_INBOX, *argv, "--to-slug", "example-gamma")
+    [record] = json.loads(out)
+    assert code == 0 and record["to"] == [f"example-gamma@{HOST_B}"]
+    assert record["source"] == f"origin/ai-git-inbox/{HOST_A}"
+    assert git(clone_b, "for-each-ref", "refs/ai-git-inbox/") == ""
+
+
+def test_given_git_inbox_and_no_tracking_main_when_parsing_main_then_it_names_the_listing(
+    capsys, clone_a
+):
+    git(clone_a, "update-ref", "-d", "refs/remotes/origin/main")
+    code, out, _ = run(capsys, clone_a, GIT_INBOX, "parse", "--source", "main", "--json")
+    assert code == 1
+    assert json.loads(out)["error"].startswith("cannot list refs/remotes/origin/main: fatal: ")

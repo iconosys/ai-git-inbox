@@ -12,7 +12,7 @@ from conftest import git
 
 from ai_git_inbox import envelope as env
 from ai_git_inbox.address import Address
-from ai_git_inbox.gitrun import GitResult, run_git
+from ai_git_inbox.gitrun import REFUSAL_REASON_MAX, GitResult, refusal_reason, run_git
 from ai_git_inbox.sender import InboxSender
 
 ALPHA = Address("example-alpha", "example-host-a")
@@ -325,3 +325,36 @@ def test_given_a_log_prefix_when_a_send_fails_then_every_line_starts_with_it(tmp
     logged = []
     _sender(clone_a, log=logged.append, log_prefix="example-inbox send").send(_message())
     assert logged and logged[0].startswith("example-inbox send unsent: remote-unreachable")
+
+
+@pytest.mark.parametrize(
+    ("stderr", "reason"),
+    [
+        ("fatal: one\n", "fatal: one"),
+        (
+            "fatal: 'origin' does not appear to be a git repository\n"
+            "fatal: Could not read from remote repository.\n\n"
+            "Please make sure you have the correct access rights\n"
+            "and the repository exists.\n",
+            "fatal: 'origin' does not appear to be a git repository ... "
+            "fatal: Could not read from remote repository. ... and the repository exists.",
+        ),
+        (
+            "remote: no gate runs here\nremote: error: cannot lock ref 'refs/heads/x': busy\n"
+            "error: failed to push some refs\n",
+            "remote: no gate runs here ... remote: error: cannot lock ref 'refs/heads/x': busy"
+            " ... error: failed to push some refs",
+        ),
+        ("notice\nfiller\nlast\n", "notice ... last"),
+    ],
+)
+def test_given_git_stderr_when_its_refusal_reason_is_built_then_a_middle_cause_line_is_kept(
+    stderr, reason
+):
+    assert refusal_reason(GitResult(rc=1, err=stderr)) == reason
+
+
+def test_given_a_long_cause_when_its_refusal_reason_is_built_then_it_stays_within_the_bound():
+    stderr = f"head\nerror: {'x' * 400}\ntail\n"
+    reason = refusal_reason(GitResult(rc=1, err=stderr))
+    assert len(reason) <= REFUSAL_REASON_MAX and reason.startswith("error: x")
