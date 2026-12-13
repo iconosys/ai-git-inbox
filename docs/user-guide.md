@@ -125,6 +125,8 @@ included; past it `status` exits 1 with `status deadline exceeded (<n>s)` rather
 partial fold. `find_also` names local refs a lookup by id also searches, such as the
 `refs/remotes/origin/main` a plain `git fetch` leaves; they are never fetched. A tool folding
 many messages calls `cli.git_inbox_status_records(app, ids)`, one fetch and one pass for all.
+`tracking_fallback` lets a lookup by id read the `refs/remotes/<remote>/<inbox prefix>` copies a
+plain `git fetch` keeps when the inbox fetch failed.
 
 ## Output dialects
 
@@ -144,6 +146,7 @@ extracted from printed, for callers that parse it:
 | `parse --source <inbox>` | fetches, then reads the fetched inbox refs | reads the remote-tracking `refs/remotes/<remote>/<inbox>/*` a plain `git fetch` left, without fetching; each record's `source` is the ref without `refs/remotes/` |
 | `match` text line | `b=direct, c=broadcast` | `<machine>: direct b; broadcast c; pending -` |
 | `status` of an id on no fetched ref | exit 7 at `tip` | exit 0, `found: false`, with `fetch` (`fetch failed (<reason>)` when it failed) and `last_watcher_fetch_at` |
+| `take`, `settle`, `confirm` | `lifecycle`'s steps; one receipt commit per recipient | `ai_git_inbox.hosted`'s steps in the `git-inbox` CLI's order, each host step a port (`docs/ports.md`): an unread recipient refuses at `state` with `<refusal> (state <label>)`, every receipt lands in one commit, and each prints `<event> <id> for <recipient>; verify: git show <remote>/<ref>:<path>` (`{"ok", "receipts", "pending", "reason"}` in `--json`; exit 1 while pending) |
 
 ## Exit codes
 

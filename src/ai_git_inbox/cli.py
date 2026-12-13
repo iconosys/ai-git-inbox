@@ -24,8 +24,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ai_git_inbox import __version__, daemon, defaults, gitrun, lifecycle, watch
+from ai_git_inbox import __version__, daemon, defaults, gitrun, hosted, lifecycle, watch
 from ai_git_inbox import config as config_mod
+from ai_git_inbox import receipts as rc
 from ai_git_inbox import state as rs
 from ai_git_inbox.address import WILDCARD, Address, AddressError, format_addresses, parse_addresses
 from ai_git_inbox.config import Config
@@ -767,7 +768,85 @@ def read_command(app: App, args: argparse.Namespace) -> int:
     return code
 
 
+def _write_receipts(app: App, args: argparse.Namespace, records: list[Any]) -> int:
+    """Commit `records` in one commit and print each one's check; a commit that did not land
+    leaves them pending for the next writer (exit 1)."""
+    sink = hosted.hooks(app).receipt_sink
+    outcome = sink.commit(records)
+    show = f"git show {app.config.remote}/{sink.ref.removeprefix('refs/heads/')}:"
+    written = []
+    for record in records:
+        path = rc.receipt_path(record.message_id, record.recipient, record.event, app.config.layout)
+        written.append(
+            {
+                "event": record.event,
+                "message_id": record.message_id,
+                "recipient": record.recipient,
+                "path": path,
+                "verify": show + path,
+            }
+        )
+    result = {
+        "ok": outcome.ok,
+        "receipts": written,
+        "pending": outcome.pending,
+        "reason": outcome.reason,
+    }
+    if not outcome.ok:
+        _emit(
+            args,
+            result,
+            f"{args.dialect}: receipt pending ({outcome.reason}); the notifier retries it",
+            error=True,
+        )
+        return EXIT_FAILED
+    lines = [
+        f"{w['event']} {w['message_id']} for {w['recipient']}; verify: {w['verify']}"
+        for w in written
+    ]
+    _emit(args, result, "\n".join(lines))
+    return EXIT_OK
+
+
+def _git_inbox_lifecycle(app: App, args: argparse.Namespace, verb: str) -> int:
+    """`take`, `settle` or `confirm` in the `git-inbox` dialect (`ai_git_inbox.hosted`)."""
+    disagreements: list[tuple[str, Any]] = []
+    try:
+        if verb == "take":
+            records = hosted.take(
+                app, args.message_id, only=tuple(args.action or ()), keep_status=args.keep_status
+            )
+        elif verb == "settle":
+            records = hosted.settle(
+                app,
+                args.message_id,
+                only=tuple(args.action or ()),
+                left_unassigned=args.left_unassigned,
+            )
+        else:
+            records, disagreements = hosted.confirm(app, args.message_id)
+    except SendRefused as exc:
+        return _send_refused(args, exc)
+    except lifecycle.StepRefused as exc:
+        return _step_refused(args, verb, exc, app, args.message_id)
+    written = _write_receipts(app, args, records)
+    if written != EXIT_OK:
+        return written
+    code = hosted.hooks(app).after_receipts.after(verb, records)
+    if not disagreements:
+        return code
+    for recipient, found in disagreements:
+        print(
+            f"{args.dialect}: confirm refused at store: {found['action']} taken by {recipient}: "
+            f"{found['field']} is {found['found'] or 'empty'}, not {found['expected']}",
+            file=sys.stderr,
+        )
+    return EXIT_STEP_REFUSED
+
+
 def take_command(app: App, args: argparse.Namespace) -> int:
+    if _git_inbox(args):
+        return _git_inbox_lifecycle(app, args, "take")
     me = _me_or_refuse(app, args)
     if isinstance(me, int):
         return me
@@ -792,6 +871,8 @@ def take_command(app: App, args: argparse.Namespace) -> int:
 
 
 def settle_command(app: App, args: argparse.Namespace) -> int:
+    if _git_inbox(args):
+        return _git_inbox_lifecycle(app, args, "settle")
     me = _me_or_refuse(app, args)
     if isinstance(me, int):
         return me
@@ -824,6 +905,8 @@ def whoami_command(app: App, args: argparse.Namespace) -> int:
 
 
 def confirm_command(app: App, args: argparse.Namespace) -> int:
+    if _git_inbox(args):
+        return _git_inbox_lifecycle(app, args, "confirm")
     me = _me_or_refuse(app, args)
     if isinstance(me, int):
         return me

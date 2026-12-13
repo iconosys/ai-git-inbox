@@ -15,7 +15,7 @@ from typing import Any
 
 from ai_git_inbox import receipts as rc
 from ai_git_inbox import state as rs
-from ai_git_inbox.address import WILDCARD, Address
+from ai_git_inbox.address import NAME_RE, WILDCARD, Address
 from ai_git_inbox.config import Config
 from ai_git_inbox.envelope import (
     EnvelopeError,
@@ -130,6 +130,19 @@ class GitStore:
             detail={"dropped": list(outcome.dropped), "parent": outcome.parent},
         )
 
+    @property
+    def receipts_ref(self) -> str:
+        return f"{self.config.inbox_ref_prefix}{self.config.host}"
+
+    def commit(self, records: list[rs.RecipientRecord]) -> rc.WriteOutcome:
+        """Commit `records` to this host's ref in one commit, through the pending set."""
+        writer = rc.ReceiptWriter(
+            sender=self.sender,
+            state_dir=self.config.state_path,
+            subject_prefix=self.config.receipts_subject_prefix,
+        )
+        return writer.commit(records, now=self.now())
+
     def put_receipt(
         self, message_id: str, recipient: str, event: str, detail: Mapping[str, Any]
     ) -> ReceiptOutcome:
@@ -141,12 +154,7 @@ class GitStore:
             message_ref=str(detail.get("message_ref", "")),
             evidence=detail.get("evidence") or {},
         )
-        writer = rc.ReceiptWriter(
-            sender=self.sender,
-            state_dir=self.config.state_path,
-            subject_prefix=self.config.receipts_subject_prefix,
-        )
-        outcome = writer.commit([record], now=self.now())
+        outcome = self.commit([record])
         path = rc.receipt_path(message_id, recipient, event, self.config.layout)
         return ReceiptOutcome(
             written=outcome.ok, location=path, reason=outcome.reason, pending=outcome.pending
@@ -356,8 +364,21 @@ class GitStore:
                     return stored
         raise NotFound(message_id)
 
-    def messages(self, message_ids: Iterable[str]) -> dict[str, StoredMessage]:
-        """The first copy of each of `message_ids` on the fetched inbox refs and `find_also`.
+    def tracking_refs(self) -> list[tuple[str, str]]:
+        """`(ref, machine)` for each remote-tracking inbox ref a plain `git fetch` keeps."""
+        tail = self.config.inbox_ref_prefix.removeprefix("refs/heads/")
+        prefix = f"refs/remotes/{self.config.remote}/{tail}"
+        return [
+            (ref, machine)
+            for ref in self.refs_under(prefix)
+            if NAME_RE.fullmatch(machine := ref.removeprefix(prefix))
+        ]
+
+    def messages(
+        self, message_ids: Iterable[str], refs: list[tuple[str, str]] | None = None
+    ) -> dict[str, StoredMessage]:
+        """The first copy of each of `message_ids` on the fetched inbox refs and `find_also`, or
+        on `refs` (`(ref, machine)` pairs) when given.
 
         Refs are read in name order and each ref's inbox directory is listed once, so many ids
         cost one pass: one `ls-tree` per ref and every body in `cat-file --batch` calls. A ref
@@ -367,7 +388,7 @@ class GitStore:
         wanted = set(message_ids)
         files = [
             InboxFile(ref=ref, machine=machine, path=file.path, blob=file.blob)
-            for ref, machine in self.read_refs(find=True)
+            for ref, machine in (self.read_refs(find=True) if refs is None else refs)
             for file in self.directory_files(ref, self.config.inbox_dir)
         ]
         texts = self.blob_texts([file.blob for file in files])
