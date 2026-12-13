@@ -283,7 +283,8 @@ def test_given_spool_hooks_when_appended_then_holder_line_stays_and_fsync_and_mo
 
     assert ledger_path.with_name("delivered.jsonl.lock").read_text() == "pid=1 host-loop\n"
     assert len(synced) == 1
-    assert ledger_path.stat().st_mode & 0o777 == 0o600
+    if os.name != "nt":
+        assert ledger_path.stat().st_mode & 0o777 == 0o600
 
 
 def test_given_no_spool_hooks_when_appended_then_the_holder_line_is_cleared_on_release(
