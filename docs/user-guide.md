@@ -117,12 +117,15 @@ extracted from printed, for callers that parse it:
 |---|---|---|
 | program name and line prefix | `ai-git-inbox` | `git-inbox` |
 | `--json` | one compact object per line | one indented document; `parse` prints a list |
-| a refused send | `{"state": "refused", "reason", "detail"}` | `{"sent": false, "refused", "detail"}` |
-| a refused lifecycle step | the send record; the locate step is `tip` | `{"ok": false, "refused", "detail"}`; the locate step is `message` |
+| a refused send | `{"state": "refused", "reason", "detail"}` | `{"sent": false, "refused", "detail"}`; the detail starts `<reason>: ` |
+| an `--action` entry that does not parse | `malformed-action` | `bad-action` |
+| a refused lifecycle step | the send record; the locate step is `tip` | `{"ok": false, "refused", "detail"}`; the locate step is `message`, naming the read namespace and any `fetch failed (<reason>)` |
 | `parse` with no input | reads the fetched inbox refs | exit 2: name files or `--source` |
-| `parse` records | path as given, with `actions` | path relative to the checkout, no `actions`; text line `RE: <re>` |
+| `parse` records | path as given, with `actions` | path relative to the checkout, no `actions`; text line `RE: <re>`; bodies checked against `max_bytes` |
+| `parse` of a file it cannot read | an error record per file, the rest still parsed | one `{"error"}` record, exit 1 |
+| `parse --source <inbox>` | fetches, then reads the fetched inbox refs | reads the remote-tracking `refs/remotes/<remote>/<inbox>/*` a plain `git fetch` left, without fetching; each record's `source` is the ref without `refs/remotes/` |
 | `match` text line | `b=direct, c=broadcast` | `<machine>: direct b; broadcast c; pending -` |
-| `status` of an id on no fetched ref | exit 7 at `tip` | exit 0, `found: false`, with `fetch` and the watcher's `last_watcher_fetch_at` |
+| `status` of an id on no fetched ref | exit 7 at `tip` | exit 0, `found: false`, with `fetch` (`fetch failed (<reason>)` when it failed) and `last_watcher_fetch_at` |
 
 ## Exit codes
 
