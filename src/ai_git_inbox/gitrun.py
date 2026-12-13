@@ -103,27 +103,24 @@ def _kill_tree(proc: subprocess.Popen) -> None:
     """Stop `proc` and everything it started, then reap it; never waits past KILL_GRACE_S.
 
     A timeout that killed only git left a helper or a hook it started holding the output
-    pipes, so reading them waited for that process to finish (on Windows, where killing a
-    process never kills its children, a read ran past its bound by that process's whole run).
+    pipes; on Windows the runner then read them until that process finished. The pipes are
+    left to the reader threads rather than closed: on Windows a close blocks while another
+    thread's read of the same pipe is pending, and the reads end once the group is gone.
     """
     try:
         if sys.platform == "win32":
-            subprocess.run(  # noqa: S603, S607 - fixed argv, no shell
+            subprocess.Popen(  # noqa: S603, S607 - fixed argv, no shell
                 ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                capture_output=True,
-                timeout=KILL_GRACE_S,
-                check=False,
-            )
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ).wait(timeout=KILL_GRACE_S)
         else:
             os.killpg(proc.pid, signal.SIGKILL)
     except (OSError, subprocess.TimeoutExpired):
         pass
     with contextlib.suppress(OSError):
         proc.kill()
-    for stream in (proc.stdin, proc.stdout, proc.stderr):
-        if stream is not None:
-            with contextlib.suppress(OSError):
-                stream.close()
     with contextlib.suppress(subprocess.TimeoutExpired):
         proc.wait(timeout=KILL_GRACE_S)
 
