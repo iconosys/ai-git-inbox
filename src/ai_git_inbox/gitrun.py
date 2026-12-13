@@ -68,10 +68,34 @@ def run_git(
 
 
 _URL_USERINFO = re.compile(r"(://)[^/@\s]+@")
+#: Upper bound on a refusal reason, so one refused push cannot flood a log.
+REFUSAL_REASON_MAX = 300
+_REFUSAL_SEPARATOR = " ... "
+_ACTIONABLE_LINE = re.compile(r"\b(?:error|fatal|rejected|refused|denied)\b", re.IGNORECASE)
+
+
+def _clip(line: str, budget: int) -> str:
+    return line if len(line) <= budget else line[: budget - 3] + "..."
+
+
+def _clip_cause(line: str) -> str:
+    """A cause line within the bound, keeping its closing `(detail)` whole when that fits."""
+    prefix, opening, detail = line.partition(" (")
+    if opening and detail.endswith(")") and len(detail) < REFUSAL_REASON_MAX:
+        room = REFUSAL_REASON_MAX - len(detail) - len(opening)
+        return f"{_clip(prefix, room)} ({detail}" if room >= len("...") else f"({detail}"
+    return _clip(line, REFUSAL_REASON_MAX)
 
 
 def refusal_reason(result: GitResult) -> str:
-    """A failed call's first and last non-empty stderr lines, one line, URL userinfo masked."""
+    """A failed call's first and last non-empty stderr lines, one line, URL userinfo masked.
+
+    A refusing hook prints its own reason first and git prints `error: failed to push some
+    refs` last, so the last line alone names the push and loses the cause. When the first line
+    is only a notice, the cause sits between them, so a `cannot lock ref` line anywhere, else the
+    first middle line naming an error, fatal, rejection, refusal or denial, is kept too and has
+    first claim on the bound.
+    """
     lines = [
         _URL_USERINFO.sub(r"\1<redacted>@", line.strip())
         for line in result.err.splitlines()
@@ -79,6 +103,27 @@ def refusal_reason(result: GitResult) -> str:
     ]
     if not lines:
         return str(result.rc)
-    if len(lines) == 1 or lines[0] == lines[-1]:
-        return lines[0][:300]
-    return f"{lines[0][:200]} ... {lines[-1][:200]}"
+    cause = next((line for line in lines if "cannot lock ref" in line.lower()), None)
+    if cause is None:
+        cause = next(
+            (
+                line
+                for line in lines[1:-1]
+                if _ACTIONABLE_LINE.search(line) or "cannot lock" in line.lower()
+            ),
+            None,
+        )
+    if cause is not None:
+        head = [lines[0]] if lines[0] != cause else []
+        tail = [lines[-1]] if lines[-1] != cause else []
+        context = len(head) + len(tail)
+        remaining = REFUSAL_REASON_MAX - len(cause) - context * len(_REFUSAL_SEPARATOR)
+        if remaining < context * len("..."):
+            return _clip_cause(cause)
+        if tail:
+            tail = [_clip(tail[0], remaining - len(head) * len("..."))]
+            remaining -= len(tail[0])
+        return _REFUSAL_SEPARATOR.join([*(_clip(line, remaining) for line in head), cause, *tail])
+    kept = [lines[0]] if len(lines) == 1 else [lines[0], lines[-1]]
+    budget = (REFUSAL_REASON_MAX - len(_REFUSAL_SEPARATOR) * (len(kept) - 1)) // len(kept)
+    return _REFUSAL_SEPARATOR.join(_clip(line, budget) for line in kept)
