@@ -219,3 +219,28 @@ def test_given_a_failing_listing_when_receipts_are_read_then_it_raises_not_retur
     store, message_id = _receipt_store(clone_b, tmp_path, failing_ls_tree)
     with pytest.raises(StoreReadError, match="ls-tree"):
         store.receipts(message_id)
+
+
+def test_given_many_blobs_when_read_in_batches_then_one_git_call_reads_each_batch(clone_a):
+    blobs = [
+        git(clone_a, "hash-object", "-w", str(path))
+        for path in _files(clone_a, {"one.md": "one\n", "two.md": "two\r\n", "three.md": "three"})
+    ]
+    calls = []
+
+    def counting(args, repo, stdin=None, *, timeout_s=None):
+        calls.append(args)
+        return run_git(args, repo, stdin, timeout_s=timeout_s)
+
+    store = GitStore(repo=clone_a, config=Config(), runner=counting)
+    texts = store.blob_texts([*blobs, "0" * 40, blobs[0]], per_call=2)
+    assert texts == {blobs[0]: "one\n", blobs[1]: "two\n", blobs[2]: "three\n"}
+    assert calls == [["cat-file", "--batch"]] * 2
+
+
+def _files(where: Path, contents: dict[str, str]) -> list[Path]:
+    paths = []
+    for name, text in contents.items():
+        (where / name).write_bytes(text.encode("utf-8"))
+        paths.append(where / name)
+    return paths

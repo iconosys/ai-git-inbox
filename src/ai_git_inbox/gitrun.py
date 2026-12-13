@@ -24,6 +24,9 @@ class GitResult:
     rc: int
     out: str = ""
     err: str = ""
+    #: stdout as git wrote it, set when `stdin` was bytes: a reader that counts bytes
+    #: (`cat-file --batch`) passes its request as bytes.
+    raw: bytes = b""
 
 
 class GitRunner(Protocol):
@@ -31,7 +34,7 @@ class GitRunner(Protocol):
         self,
         args: list[str],
         repo: Path,
-        stdin: str | None = None,
+        stdin: str | bytes | None = None,
         *,
         timeout_s: float | None = None,
     ) -> GitResult: ...
@@ -40,7 +43,7 @@ class GitRunner(Protocol):
 def run_git(
     args: list[str],
     repo: Path,
-    stdin: str | None = None,
+    stdin: str | bytes | None = None,
     *,
     timeout_s: float | None = None,
     extra_env: Mapping[str, str] | None = None,
@@ -50,7 +53,7 @@ def run_git(
         proc = subprocess.run(  # noqa: S603 - fixed argv, no shell
             ["git", *args],
             cwd=str(repo),
-            input=stdin.encode("utf-8") if stdin is not None else None,
+            input=stdin.encode("utf-8") if isinstance(stdin, str) else stdin,
             capture_output=True,
             timeout=DEFAULT_GIT_TIMEOUT_S if timeout_s is None else timeout_s,
             env=env,
@@ -64,7 +67,12 @@ def run_git(
     def text(raw: bytes) -> str:
         return raw.decode("utf-8", errors="replace").replace("\r\n", "\n")
 
-    return GitResult(rc=proc.returncode, out=text(proc.stdout).strip(), err=text(proc.stderr))
+    return GitResult(
+        rc=proc.returncode,
+        out=text(proc.stdout).strip(),
+        err=text(proc.stderr),
+        raw=proc.stdout if isinstance(stdin, bytes) else b"",
+    )
 
 
 _URL_USERINFO = re.compile(r"(://)[^/@\s]+@")

@@ -38,6 +38,27 @@ from ai_git_inbox.ports import (
 from ai_git_inbox.sender import InboxSender
 
 STORE_NAME = "git"
+#: Blobs one `git cat-file --batch` call reads.
+BLOB_BATCH = 500
+
+
+def _batch_texts(data: bytes, blobs: list[str]) -> dict[str, str]:
+    """`{blob: text}` from one `cat-file --batch` answer to `blobs`, in the order asked."""
+    texts: dict[str, str] = {}
+    position = 0
+    for blob in blobs:
+        end = data.find(b"\n", position)
+        header = data[position:end].decode("utf-8", "replace").split() if end >= 0 else []
+        if header == [blob, "missing"]:
+            position = end + 1
+            continue
+        if len(header) != 3 or not header[2].isdigit() or end + 1 + int(header[2]) > len(data):
+            raise StoreReadError(f"cat-file --batch answered {blob} with no readable object")
+        start, stop = end + 1, end + 1 + int(header[2])
+        body = data[start:stop].decode("utf-8", "replace").replace("\r\n", "\n")
+        texts[blob] = body.strip() + "\n"
+        position = stop + 1
+    return texts
 
 
 @dataclass(frozen=True)
@@ -231,9 +252,46 @@ class GitStore:
             if is_message_path(path, self.config.layout)
         ]
 
+    def refs_under(self, prefix: str) -> list[str]:
+        """Every ref under `prefix`; [] when none is there or the listing fails."""
+        listed = self._git(["for-each-ref", "--format=%(refname)", prefix])
+        return [ref for ref in listed.out.splitlines() if ref] if listed.rc == 0 else []
+
+    def directory_files(self, ref: str, directory: str) -> list[InboxFile]:
+        """Every message file on `ref` under `directory`, in tree order; raises
+        :class:`StoreReadError` naming `ref` when it cannot be listed."""
+        listed = self._git(["ls-tree", "-r", "-z", ref, "--", directory])
+        if listed.rc != 0:
+            raise StoreReadError(f"cannot list {ref}: {listed.err.strip() or listed.rc}")
+        files = []
+        for entry in filter(None, listed.out.split("\0")):
+            meta, _, path = entry.partition("\t")
+            if is_message_path(path, self.config.layout):
+                files.append(InboxFile(ref=ref, machine="", path=path, blob=meta.split()[-1]))
+        return files
+
     def blob_text(self, blob: str) -> str | None:
         shown = self._git(["cat-file", "blob", blob])
         return shown.out + "\n" if shown.rc == 0 else None
+
+    def blob_texts(self, blobs: list[str], *, per_call: int = BLOB_BATCH) -> dict[str, str]:
+        """`{blob: text}` read `per_call` blobs to one `git cat-file --batch`; each text as
+        :meth:`blob_text` gives it. A blob git reports missing is absent; a failed call raises
+        :class:`StoreReadError`."""
+        texts: dict[str, str] = {}
+        wanted = list(dict.fromkeys(blobs))
+        for first in range(0, len(wanted), max(per_call, 1)):
+            chunk = wanted[first : first + max(per_call, 1)]
+            shown = self.runner(
+                ["cat-file", "--batch"],
+                self.repo,
+                "".join(f"{blob}\n" for blob in chunk).encode("utf-8"),
+                timeout_s=float(self.config.send_git_timeout_s),
+            )
+            if shown.rc != 0:
+                raise StoreReadError(f"cat-file --batch failed ({refusal_reason(shown)})")
+            texts.update(_batch_texts(shown.raw, chunk))
+        return texts
 
     def source_of(self, machine: str) -> str:
         if machine in self.also_read.values():
