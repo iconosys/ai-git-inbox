@@ -28,6 +28,11 @@ adapter can replace this way are `actions`, `evidence`, `commands`, `hold`, `ses
 | `AddresseeCheck` | whether each named addressee is a known session | none: no check; `send --allow-unknown-session` skips one |
 | `TakeEvidence` | extra facts a take must prove | nothing extra |
 | `FetchRecord` | when this host's watcher last fetched, for `status` after a failed fetch | the watcher's `<state_dir>/status.json` |
+| `Identities` | in the `git-inbox` dialect's take, settle and confirm: this session, the slug it is addressed as, whether it sent a message | the host and session ports; addressed and sent by that name only |
+| `ReadStates` | a recipient's state behind what its receipts fold to | the folded state |
+| `TaskSteps` | the task-store steps of a take, settle or confirm, and each receipt's evidence | the `ActionProvider` and `TakeEvidence` |
+| `ReceiptSink` | commits a verb's receipts in one commit, and names the ref they land on | the git store's writer on `<inbox_ref_prefix><host>` |
+| `AfterReceipts` | what runs once a verb's receipts landed, and its exit status | after a settle, the session's notice is cleared |
 | `MachineCommandHandler` | applies a `session:` command addressed to `*@<host>` | none: settled once as `session-unsupported-machine-command` |
 | `PeopleDirectory` | people, aliases, groups, host owners | none yet (typed recipients) |
 | `HumanNotifier` | tells a person outside an AI session | none |

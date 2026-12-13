@@ -13,7 +13,7 @@ from typing import Any, Protocol
 from ai_git_inbox.address import Address
 from ai_git_inbox.config import Config
 from ai_git_inbox.envelope import Action, Envelope, Message
-from ai_git_inbox.state import Found
+from ai_git_inbox.state import Found, RecipientRecord, RecipientView
 
 MACHINE_TARGET = "__machine__"
 
@@ -216,6 +216,70 @@ class FetchRecord(Protocol):
         """When this host's watcher last fetched the remote; "" when unknown."""
 
 
+class Identities(Protocol):
+    """Who this session is on a message, for the `git-inbox` dialect's take, settle and confirm."""
+
+    def me(self) -> Address:
+        """This session's address; raises `SendRefused("sender-unresolved", ...)` when unknown."""
+
+    def addressed_as(self, envelope: Envelope, me: Address) -> str:
+        """The slug `me` is addressed as on `envelope` (its own, or a name it held), "" if none."""
+
+    def sent_by(self, envelope: Envelope, me: Address) -> bool:
+        """Whether `me` sent `envelope`, under its own name or one it held when it was sent."""
+
+
+class ReadStates(Protocol):
+    def state(self, envelope: Envelope, recipient: str, folded: str) -> str:
+        """`recipient`'s state given `folded`, the state its receipts fold to; a host that
+        records reads before their receipt lands answers from that record."""
+
+
+class TaskSteps(Protocol):
+    """The task-store steps of a take, settle or confirm; each raises `StepRefused` naming the
+    step that failed and returns the receipt's evidence."""
+
+    def take(
+        self,
+        envelope: Envelope,
+        actions: Sequence[Action],
+        recipient: Address,
+        me: Address,
+        *,
+        keep_status: bool,
+    ) -> Mapping[str, Any]: ...
+
+    def settle(
+        self,
+        envelope: Envelope,
+        actions: Sequence[Action],
+        recipient: Address,
+        me: Address,
+        *,
+        left_unassigned: str | None,
+    ) -> Mapping[str, Any]: ...
+
+    def confirm(
+        self, envelope: Envelope, takers: Sequence[RecipientView]
+    ) -> list[tuple[Mapping[str, Any], Mapping[str, str] | None]]:
+        """Per taker, in order: the evidence, and the first disagreement (`action`, `field`,
+        `expected`, `found`) or None when the task store agrees with the take."""
+
+
+class ReceiptSink(Protocol):
+    @property
+    def ref(self) -> str:
+        """The ref the receipts land on."""
+
+    def commit(self, records: Sequence[RecipientRecord]) -> Any:
+        """Commit `records` in one commit; a `receipts.WriteOutcome`."""
+
+
+class AfterReceipts(Protocol):
+    def after(self, verb: str, records: Sequence[RecipientRecord]) -> int:
+        """Run once `verb`'s receipts landed; the verb's exit status."""
+
+
 @dataclass(frozen=True)
 class CommandResult:
     outcome: str
@@ -251,6 +315,11 @@ class Ports:
     notifiers: tuple[HumanNotifier, ...] = ()
     addressees: AddresseeCheck | None = None
     fetches: FetchRecord | None = None
+    identities: Identities | None = None
+    read_states: ReadStates | None = None
+    task_steps: TaskSteps | None = None
+    receipt_sink: ReceiptSink | None = None
+    after_receipts: AfterReceipts | None = None
 
     def need(self, name: str) -> Any:
         value = getattr(self, name)
@@ -269,4 +338,9 @@ _PORT_NAMES = {
     "people": "PeopleDirectory",
     "addressees": "AddresseeCheck",
     "fetches": "FetchRecord",
+    "identities": "Identities",
+    "read_states": "ReadStates",
+    "task_steps": "TaskSteps",
+    "receipt_sink": "ReceiptSink",
+    "after_receipts": "AfterReceipts",
 }

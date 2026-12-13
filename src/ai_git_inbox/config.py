@@ -94,6 +94,9 @@ class Config:
     #: Local refs searched for a message by its id beside the fetched inbox refs, never fetched
     #: and never read for receipts; each source is named by the ref's last segment.
     find_also: tuple[str, ...] = ()
+    #: When the inbox fetch failed, a lookup by id also reads the remote-tracking copies a plain
+    #: `git fetch` keeps under `refs/remotes/<remote>/<inbox ref prefix>` (the `git-inbox` dialect).
+    tracking_fallback: bool = False
     #: Read files under a registered session's or the broadcast directory before the rest.
     read_local_first: bool = False
     #: Compact the delivered ledger once it passes this many lines (0: never).
