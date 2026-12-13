@@ -13,6 +13,7 @@ those of the CLI this package was extracted from (docs/user-guide.md § Output d
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import datetime as dt
 import json
 import os
@@ -23,7 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ai_git_inbox import __version__, daemon, defaults, lifecycle, watch
+from ai_git_inbox import __version__, daemon, defaults, gitrun, lifecycle, watch
 from ai_git_inbox import config as config_mod
 from ai_git_inbox import state as rs
 from ai_git_inbox.address import WILDCARD, Address, AddressError, format_addresses, parse_addresses
@@ -648,46 +649,86 @@ def inbox_command(app: App, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def git_inbox_status_records(app: App, message_ids: Sequence[str]) -> dict[str, dict[str, Any]]:
+    """`status <id> --json`'s `git-inbox` record for each id, from one fetch and one pass over
+    the store's refs; a caller folding many ids pays that pass once."""
+    app.store.ensure_fetched()
+    reason = app.store.fetch_reason
+    fetch = f"fetch failed ({reason})" if reason else ""
+    records = {}
+    for message_id, view in lifecycle.status_views(app.store, message_ids).items():
+        envelope = view.stored.envelope if view.stored is not None else None
+        records[message_id] = {
+            "message_id": message_id,
+            "found": envelope is not None,
+            "from": str(envelope.from_) if envelope and envelope.from_ else None,
+            "re": envelope.re if envelope else None,
+            "recipients": [{**row.as_record(), "locations": row.locations} for row in view.rows],
+            "foreign": [
+                {"recipient": f.record.recipient, "event": f.record.event, "location": f.location}
+                for f in view.foreign
+            ],
+            "fetch": fetch or "ok",
+        }
+    return records
+
+
+def _last_fetch_at(app: App) -> str:
+    fetches = app.ports.fetches
+    return (
+        fetches.last_fetch_at()
+        if fetches is not None
+        else watch.last_fetch_at(app.config.state_path)
+    )
+
+
 def _git_inbox_status(app: App, args: argparse.Namespace) -> int:
     """Exits 0 for an id on no fetched ref too: `found` is false and its receipts still fold."""
-    view = lifecycle.status_view(app.store, args.message_id)
-    envelope = view.stored.envelope if view.stored is not None else None
-    fetch = _fetch_failure(app, args)
-    record: dict[str, Any] = {
-        "message_id": args.message_id,
-        "found": envelope is not None,
-        "from": str(envelope.from_) if envelope and envelope.from_ else None,
-        "re": envelope.re if envelope else None,
-        "recipients": [{**row.as_record(), "locations": row.locations} for row in view.rows],
-        "foreign": [
-            {"recipient": f.record.recipient, "event": f.record.event, "location": f.location}
-            for f in view.foreign
-        ],
-        "fetch": fetch or "ok",
-    }
-    if fetch:
-        record["last_watcher_fetch_at"] = watch.last_fetch_at(app.config.state_path)
+    record = git_inbox_status_records(app, [args.message_id])[args.message_id]
+    if record["fetch"] != "ok":
+        record["last_watcher_fetch_at"] = _last_fetch_at(app)
     if args.json:
         print(_dumps(args, record))
         return EXIT_OK
     print(
         f"{args.message_id}: "
-        + (f"from {record['from']} RE: {record['re']}" if envelope else "not on any fetched tip")
+        + (
+            f"from {record['from']} RE: {record['re']}"
+            if record["found"]
+            else "not on any fetched tip"
+        )
     )
-    if fetch:
+    if record["fetch"] != "ok":
         print(
-            f"  ({fetch}; the notifier last fetched at "
+            f"  ({record['fetch']}; the notifier last fetched at "
             f"{record['last_watcher_fetch_at'] or 'unknown'})"
         )
-    for row in view.rows:
-        events = " ".join(f"{event}={at}" for event, at in row.events.items())
-        print(f"{row.recipient}  {row.state}" + (f"  {events}" if events else ""))
+    for row in record["recipients"]:
+        events = " ".join(f"{event}={at}" for event, at in row["events"].items())
+        print(f"{row['recipient']}  {row['state']}" + (f"  {events}" if events else ""))
     for item in record["foreign"]:
         print(f"{rs.FOREIGN_RECEIPT}  {item['recipient']} {item['event']} at {item['location']}")
     return EXIT_OK
 
 
 def status_command(app: App, args: argparse.Namespace) -> int:
+    """`status_deadline_s` bounds every git call of the read with one deadline, the fetch
+    included; past it the read is unknown, so it exits 1 rather than print a partial fold."""
+    seconds = app.config.status_deadline_s
+    if seconds:
+        store = dataclasses.replace(
+            app.store, runner=gitrun.deadline_runner(app.store.runner, seconds)
+        )
+        app = dataclasses.replace(app, store=store)
+    try:
+        return _status(app, args)
+    except gitrun.DeadlineExceeded:
+        detail = f"status deadline exceeded ({seconds}s)"
+        _emit(args, {"ok": False, "error": detail}, f"{args.dialect}: {detail}", error=True)
+        return EXIT_FAILED
+
+
+def _status(app: App, args: argparse.Namespace) -> int:
     if _git_inbox(args):
         return _git_inbox_status(app, args)
     try:

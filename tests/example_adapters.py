@@ -61,3 +61,15 @@ def evidence(_config):
 
 def addressees(_config):
     return Addressees()
+
+
+LAST_FETCH_AT = "2026-01-02T03:04:05Z"
+
+
+class Fetches:
+    def last_fetch_at(self):
+        return LAST_FETCH_AT
+
+
+def fetches(_config):
+    return Fetches()

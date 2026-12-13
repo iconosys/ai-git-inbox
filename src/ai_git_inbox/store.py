@@ -8,7 +8,7 @@ those trees; a fetch failure is recorded and the last fetched tips are still rea
 from __future__ import annotations
 
 import datetime as dt
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -40,6 +40,8 @@ from ai_git_inbox.sender import InboxSender
 STORE_NAME = "git"
 #: Blobs one `git cat-file --batch` call reads.
 BLOB_BATCH = 500
+#: Receipt directories one `git ls-tree` call lists, kept short of any OS's argument limit.
+PATHSPEC_BATCH = 200
 
 
 def _batch_texts(data: bytes, blobs: list[str]) -> dict[str, str]:
@@ -109,7 +111,7 @@ class GitStore:
         )
 
     def _git(self, args: list[str]) -> Any:
-        return self.runner(args, self.repo, None, timeout_s=float(self.config.send_git_timeout_s))
+        return self.runner(args, self.repo, None, timeout_s=self.config.read_timeout_s)
 
     # Writes
 
@@ -190,9 +192,13 @@ class GitStore:
         if not self.fetched:
             self.fetch()
 
-    def read_refs(self) -> list[tuple[str, str]]:
-        """`(ref, machine)` for every fetched inbox ref; a `fetch_also` ref carries its name."""
+    def read_refs(self, *, find: bool = False) -> list[tuple[str, str]]:
+        """`(ref, machine)` for every fetched inbox ref; a `fetch_also` ref carries its name.
+
+        With `find`, each `find_also` ref that exists is listed too, named the same way."""
         also = self.also_read
+        if find:
+            also = {**also, **{ref: ref.rsplit("/", 1)[-1] for ref in self.config.find_also}}
         listed = self._git(
             ["for-each-ref", "--format=%(refname)", self.config.read_namespace, *also]
         )
@@ -286,7 +292,7 @@ class GitStore:
                 ["cat-file", "--batch"],
                 self.repo,
                 "".join(f"{blob}\n" for blob in chunk).encode("utf-8"),
-                timeout_s=float(self.config.send_git_timeout_s),
+                timeout_s=self.config.read_timeout_s,
             )
             if shown.rc != 0:
                 raise StoreReadError(f"cat-file --batch failed ({refusal_reason(shown)})")
@@ -294,7 +300,8 @@ class GitStore:
         return texts
 
     def source_of(self, machine: str) -> str:
-        if machine in self.also_read.values():
+        found = {ref.rsplit("/", 1)[-1] for ref in self.config.find_also}
+        if machine in found or machine in self.also_read.values():
             return machine
         return f"{self.config.inbox_ref_prefix.removeprefix('refs/heads/')}{machine}"
 
@@ -333,7 +340,7 @@ class GitStore:
 
     def get(self, message_id: str) -> StoredMessage:
         self.ensure_fetched()
-        for ref, machine in self.read_refs():
+        for ref, machine in self.read_refs(find=True):
             grep = self._git(["grep", "-l", "-F", "-e", f"ID: {message_id}", ref, "--"])
             if grep.rc != 0:
                 continue
@@ -349,6 +356,43 @@ class GitStore:
                     return stored
         raise NotFound(message_id)
 
+    def messages(self, message_ids: Iterable[str]) -> dict[str, StoredMessage]:
+        """The first copy of each of `message_ids` on the fetched inbox refs and `find_also`.
+
+        Refs are read in name order and each ref's inbox directory is listed once, so many ids
+        cost one pass: one `ls-tree` per ref and every body in `cat-file --batch` calls. A ref
+        that cannot be listed or read raises :class:`StoreReadError`.
+        """
+        self.ensure_fetched()
+        wanted = set(message_ids)
+        files = [
+            InboxFile(ref=ref, machine=machine, path=file.path, blob=file.blob)
+            for ref, machine in self.read_refs(find=True)
+            for file in self.directory_files(ref, self.config.inbox_dir)
+        ]
+        texts = self.blob_texts([file.blob for file in files])
+        found: dict[str, StoredMessage] = {}
+        for file in files:
+            text = texts.get(file.blob)
+            if text is None:
+                continue
+            try:
+                envelope = parse_envelope(
+                    text,
+                    path=file.path,
+                    source=self.source_of(file.machine),
+                    max_bytes=None,
+                    layout=self.config.layout,
+                )
+            except EnvelopeError:
+                continue
+            if envelope.id in wanted:
+                found.setdefault(
+                    envelope.id,
+                    StoredMessage(envelope=envelope, location=file.path, source=file.ref),
+                )
+        return found
+
     def receipts(self, message_id: str) -> list[rs.Found]:
         """Every receipt for `message_id` on every fetched ref, read by blob id.
 
@@ -357,30 +401,44 @@ class GitStore:
         every platform. A failed listing or read raises :class:`StoreReadError`, because "no
         receipts" read from a git call that failed would look like an unread message.
         """
+        return self.receipts_of([message_id])[message_id]
+
+    def receipts_of(self, message_ids: Iterable[str]) -> dict[str, list[rs.Found]]:
+        """:meth:`receipts` for each of `message_ids`, listed per ref in pathspec batches and
+        read in `cat-file --batch` calls."""
         self.ensure_fetched()
-        directory = rc.message_receipts_dir(message_id, self.config.layout)
-        found = []
+        layout = self.config.layout
+        directories = {rc.message_receipts_dir(mid, layout): mid for mid in message_ids}
+        found: dict[str, list[rs.Found]] = {mid: [] for mid in directories.values()}
+        names = sorted(directories)
+        entries = []
         for ref, machine in self.read_refs():
-            listed = self._git(["ls-tree", "-z", "--full-tree", ref, "--", f"{directory}/"])
-            if listed.rc != 0:
-                raise StoreReadError(f"ls-tree {ref} failed ({refusal_reason(listed)})")
-            for entry in listed.out.split("\0"):
-                meta, _, path = entry.partition("\t")
-                if not path.endswith(".json") or len(meta.split()) != 3:
-                    continue
-                _mode, kind, oid = meta.split()
-                if kind != "blob":
-                    continue
-                shown = self._git(["cat-file", "blob", oid])
-                if shown.rc != 0:
-                    raise StoreReadError(f"cat-file {oid} failed ({refusal_reason(shown)})")
-                try:
-                    record = rc.parse(shown.out)
-                except rs.RecordError:
-                    continue
-                found.append(
-                    rs.Found(writer_machine=machine, record=record, location=f"{ref}:{path}")
+            for first in range(0, len(names), PATHSPEC_BATCH):
+                chunk = names[first : first + PATHSPEC_BATCH]
+                listed = self._git(
+                    ["ls-tree", "-z", "--full-tree", ref, "--", *(f"{d}/" for d in chunk)]
                 )
+                if listed.rc != 0:
+                    raise StoreReadError(f"ls-tree {ref} failed ({refusal_reason(listed)})")
+                for entry in listed.out.split("\0"):
+                    meta, _, path = entry.partition("\t")
+                    if not path.endswith(".json") or len(meta.split()) != 3:
+                        continue
+                    _mode, kind, oid = meta.split()
+                    directory = path.rpartition("/")[0]
+                    if kind == "blob" and directory in directories:
+                        entries.append((directories[directory], machine, ref, path, oid))
+        texts = self.blob_texts([oid for *_rest, oid in entries])
+        for message_id, machine, ref, path, oid in entries:
+            if oid not in texts:
+                raise StoreReadError(f"cat-file {oid} found no object")
+            try:
+                record = rc.parse(texts[oid])
+            except rs.RecordError:
+                continue
+            found[message_id].append(
+                rs.Found(writer_machine=machine, record=record, location=f"{ref}:{path}")
+            )
         return found
 
     def domain(self) -> str:

@@ -27,6 +27,7 @@ adapter can replace this way are `actions`, `evidence`, `commands`, `hold`, `ses
 | `ActionProvider` | check (with `published_head`), assign (with `keep_status`), settle and verify a message's actions | none: a send with actions exits 6, a take, settle or confirm exits 7 at `action-provider` |
 | `AddresseeCheck` | whether each named addressee is a known session | none: no check; `send --allow-unknown-session` skips one |
 | `TakeEvidence` | extra facts a take must prove | nothing extra |
+| `FetchRecord` | when this host's watcher last fetched, for `status` after a failed fetch | the watcher's `<state_dir>/status.json` |
 | `MachineCommandHandler` | applies a `session:` command addressed to `*@<host>` | none: settled once as `session-unsupported-machine-command` |
 | `PeopleDirectory` | people, aliases, groups, host owners | none yet (typed recipients) |
 | `HumanNotifier` | tells a person outside an AI session | none |
@@ -62,6 +63,10 @@ first, with the next cursor. `receipts` returns every `recipient-state/1` record
 with the machine whose ref (or partition) carried it, which the fold uses to reject a receipt
 written by the wrong party.
 
+A store may also offer `messages(ids)` and `receipts_of(ids)`, each a dict keyed by id; then
+`status` reads every id it names in one pass rather than one `get` and `receipts` per id. The
+git store offers both.
+
 ### The core send path
 
 ```text
@@ -83,7 +88,9 @@ A put that raises, times out or returns an unconfirmed outcome is never reported
 the checkout's HEAD, index and working tree untouched, with a re-fetch and retry when another
 writer moved the ref. Receipts land on the acting machine's own ref under
 `<inbox_dir>/_receipts/<YYYY-MM-DD>/<message-id>/<slug>@<host>.<event>.json`. Reads fetch every
-host's ref into `<read_namespace>*` once per process.
+host's ref into `<read_namespace>*` once per process. Each read's git call is bounded by
+`read_git_timeout_s` (0: `send_git_timeout_s`). A lookup by id also searches the local refs
+`find_also` names, which it never fetches and never reads for receipts.
 
 ### The conformance suite
 

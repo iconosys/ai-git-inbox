@@ -62,6 +62,10 @@ class Config:
     retention_days: int = 30
     pending_ttl_s: int = 604800
     send_git_timeout_s: int = 120
+    #: The bound on each git call a store read makes; 0 uses `send_git_timeout_s`.
+    read_git_timeout_s: int = 0
+    #: One deadline over every git call of a `status` read, the fetch included; 0: none.
+    status_deadline_s: int = 0
     send_lock_timeout_s: int = 20
     send_push_attempts: int = 6
     send_lock_name: str = "ai-git-inbox-send"
@@ -87,6 +91,9 @@ class Config:
     #: Watcher-loop choices a consumer can pin; each default is the standalone watcher's.
     #: `<remote ref>:<local ref>` pairs fetched beside the inbox refs and read as message tips.
     fetch_also: tuple[str, ...] = ()
+    #: Local refs searched for a message by its id beside the fetched inbox refs, never fetched
+    #: and never read for receipts; each source is named by the ref's last segment.
+    find_also: tuple[str, ...] = ()
     #: Read files under a registered session's or the broadcast directory before the rest.
     read_local_first: bool = False
     #: Compact the delivered ledger once it passes this many lines (0: never).
@@ -117,6 +124,10 @@ class Config:
     @property
     def state_path(self) -> Path:
         return Path(self.state_dir) if self.state_dir else Path(user_state_dir("ai-git-inbox"))
+
+    @property
+    def read_timeout_s(self) -> float:
+        return float(self.read_git_timeout_s or self.send_git_timeout_s)
 
     @property
     def poll_s(self) -> int:

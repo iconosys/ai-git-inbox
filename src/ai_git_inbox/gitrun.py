@@ -6,9 +6,13 @@ folded to LF and undecodable bytes replaced, so a peer's message cannot make the
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
+import signal
 import subprocess
+import sys
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -50,29 +54,115 @@ def run_git(
 ) -> GitResult:
     env = {**os.environ, **(extra_env or {}), **NON_INTERACTIVE_GIT_ENV}
     try:
-        proc = subprocess.run(  # noqa: S603 - fixed argv, no shell
+        proc = subprocess.Popen(  # noqa: S603 - fixed argv, no shell
             ["git", *args],
             cwd=str(repo),
-            input=stdin.encode("utf-8") if isinstance(stdin, str) else stdin,
-            capture_output=True,
-            timeout=DEFAULT_GIT_TIMEOUT_S if timeout_s is None else timeout_s,
+            stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             env=env,
-            check=False,
+            **_OWN_GROUP,
         )
-    except subprocess.TimeoutExpired:
-        return GitResult(rc=TIMEOUT_RC, err=f"git {args[0]} timed out")
     except OSError as exc:
         return GitResult(rc=127, err=f"{type(exc).__name__}: {exc.strerror or exc}")
+    try:
+        stdout, stderr = proc.communicate(
+            input=stdin.encode("utf-8") if isinstance(stdin, str) else stdin,
+            timeout=DEFAULT_GIT_TIMEOUT_S if timeout_s is None else timeout_s,
+        )
+    except subprocess.TimeoutExpired:
+        _kill_tree(proc)
+        return GitResult(rc=TIMEOUT_RC, err=f"git {args[0]} timed out")
+    except BaseException:
+        _kill_tree(proc)
+        raise
 
     def text(raw: bytes) -> str:
         return raw.decode("utf-8", errors="replace").replace("\r\n", "\n")
 
     return GitResult(
         rc=proc.returncode,
-        out=text(proc.stdout).strip(),
-        err=text(proc.stderr),
-        raw=proc.stdout if isinstance(stdin, bytes) else b"",
+        out=text(stdout).strip(),
+        err=text(stderr),
+        raw=stdout if isinstance(stdin, bytes) else b"",
     )
+
+
+#: Git runs in its own process group (POSIX session, Windows process group), so a timeout can
+#: stop every process it started, helpers and hooks included, not only git itself.
+_OWN_GROUP: dict = (
+    {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    if sys.platform == "win32"
+    else {"start_new_session": True}
+)
+#: How long a killed git's pipes are waited on before the call returns without them.
+KILL_GRACE_S = 2.0
+
+
+def _kill_tree(proc: subprocess.Popen) -> None:
+    """Stop `proc` and everything it started, then reap it; never waits past KILL_GRACE_S.
+
+    A timeout that killed only git left a helper or a hook it started holding the output
+    pipes; on Windows the runner then read them until that process finished. The pipes are
+    left to the reader threads rather than closed: on Windows a close blocks while another
+    thread's read of the same pipe is pending, and the reads end once the group is gone.
+    """
+    try:
+        if sys.platform == "win32":
+            subprocess.Popen(  # noqa: S603, S607 - fixed argv, no shell
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ).wait(timeout=KILL_GRACE_S)
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    with contextlib.suppress(OSError):
+        proc.kill()
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=KILL_GRACE_S)
+
+
+class DeadlineExceeded(Exception):
+    """A read ran past the deadline :func:`deadline_runner` set, so its answer is unknown."""
+
+    def __init__(self, seconds: float) -> None:
+        self.seconds = seconds
+        super().__init__(f"deadline exceeded ({seconds:g}s)")
+
+
+def deadline_runner(runner: GitRunner, seconds: float) -> GitRunner:
+    """`runner` with one deadline, `seconds` from now, over every call it makes.
+
+    Each call is bounded by what is left of the deadline when its own bound is longer. A call
+    that starts after the deadline, or that returns past it, raises :class:`DeadlineExceeded`,
+    so a read never folds an answer that finished late.
+    """
+    deadline = time.monotonic() + seconds
+
+    def bounded(
+        args: list[str],
+        repo: Path,
+        stdin: str | bytes | None = None,
+        *,
+        timeout_s: float | None = None,
+    ) -> GitResult:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise DeadlineExceeded(seconds)
+        result = runner(
+            args,
+            repo,
+            stdin,
+            timeout_s=remaining if timeout_s is None else min(remaining, timeout_s),
+        )
+        if time.monotonic() >= deadline:
+            raise DeadlineExceeded(seconds)
+        return result
+
+    return bounded
 
 
 _URL_USERINFO = re.compile(r"(://)[^/@\s]+@")

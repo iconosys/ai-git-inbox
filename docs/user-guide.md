@@ -108,6 +108,12 @@ an action deliberately left unassigned.
 recipient's directory and `--since-hours` the files stamped that recently. `match` probes this
 host's session directory when `--live` is not given.
 
+`status_deadline_s` puts one deadline over every git call a `status` read makes, the fetch
+included; past it `status` exits 1 with `status deadline exceeded (<n>s)` rather than print a
+partial fold. `find_also` names local refs a lookup by id also searches, such as the
+`refs/remotes/origin/main` a plain `git fetch` leaves; they are never fetched. A tool folding
+many messages calls `cli.git_inbox_status_records(app, ids)`, one fetch and one pass for all.
+
 ## Output dialects
 
 `cli_dialect = "git-inbox"` makes the CLI print what the `git-inbox` CLI this package was
