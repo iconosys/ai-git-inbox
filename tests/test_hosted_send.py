@@ -71,15 +71,14 @@ BROADCAST = {
         (
             (),
             "broadcast-needs-reason",
-            "broadcast-needs-reason: address the sessions that must act (slug@machine); a "
+            "address the sessions that must act (slug@machine); a "
             "wildcard send is for a fleet-wide gate or incident only: pass --broadcast-reason "
             "gate|incident (messaging.md § Wildcards)",
         ),
         (
             ("--broadcast-reason", "whim"),
             "broadcast-reason-unknown",
-            "broadcast-reason-unknown: 'whim' is not one of gate, incident "
-            "([inbox].broadcast_reasons)",
+            "'whim' is not one of gate, incident ([inbox].broadcast_reasons)",
         ),
     ],
 )
