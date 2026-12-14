@@ -908,7 +908,7 @@ def test_given_the_git_inbox_dialect_when_an_action_does_not_parse_then_it_refus
         {
             "sent": False,
             "refused": "bad-action",
-            "detail": "bad-action: malformed:actions: 'no-repo' is not <task-id>@<repo>",
+            "detail": "malformed:actions: 'no-repo' is not <task-id>@<repo>",
         },
     )
 
