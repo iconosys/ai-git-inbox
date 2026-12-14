@@ -117,6 +117,9 @@ class Config:
     #: Write `held/<id>--<target>.json` and `status.json`; off, the poll report alone carries them.
     write_held: bool = True
     write_status: bool = True
+    #: tmux session-name prefixes (`c-`, `cx-r-`): a live tmux session `<prefix><slug>` is a live
+    #: session `<slug>` beside the registration files; the longest matching prefix wins.
+    tmux_session_prefixes: tuple[str, ...] = ()
     #: `[adapters]`: port name -> `module:factory`, each factory called with this config.
     adapters: tuple[tuple[str, str], ...] = ()
 
