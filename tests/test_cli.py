@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import subprocess
+import tempfile
 from pathlib import Path
 
 import example_adapters
@@ -635,6 +639,39 @@ def test_given_no_live_flag_when_matching_this_host_then_its_registered_sessions
     )
     record = _json(out)
     assert (record["broadcast"], record["reason"]) == (None, "live-sessions-unavailable")
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="tmux is not installed")
+def test_given_tmux_prefixes_when_matching_this_host_then_prefixed_tmux_sessions_are_live(
+    capsys, clone_a, tmp_path
+):
+    sockets = Path(tempfile.mkdtemp(prefix="agi-tmux-"))
+    tmux_env = {k: v for k, v in os.environ.items() if k != "TMUX"}
+    tmux_env["TMUX_TMPDIR"] = str(sockets)
+    for name in ("c-example-delta", "cx-r-example-epsilon", "other-example-zeta"):
+        subprocess.run(["tmux", "new-session", "-d", "-s", name], env=tmux_env, check=True)
+    try:
+        prefixed = _env(
+            tmp_path,
+            HOST_A,
+            "example-alpha",
+            TMUX_TMPDIR=str(sockets),
+            AI_GIT_INBOX_TMUX_SESSION_PREFIXES="c-,cx-,cx-r-",
+        )
+        code, out, _ = run(capsys, clone_a, prefixed, "match", "--to", f"*@{HOST_A}", "--json")
+        assert code == 0 and _json(out)["classes"] == {
+            "example-delta": "broadcast",
+            "example-epsilon": "broadcast",
+        }
+        unprefixed = _env(tmp_path, HOST_A, "example-alpha", TMUX_TMPDIR=str(sockets))
+        code, out, _ = run(capsys, clone_a, unprefixed, "match", "--to", f"*@{HOST_A}", "--json")
+        assert code == 0 and _json(out)["classes"] == {}
+        subprocess.run(["tmux", "kill-server"], env=tmux_env, check=True)
+        code, out, _ = run(capsys, clone_a, prefixed, "match", "--to", f"*@{HOST_A}", "--json")
+        assert code == 0 and _json(out)["classes"] == {}
+    finally:
+        subprocess.run(["tmux", "kill-server"], env=tmux_env, check=False, capture_output=True)
+        shutil.rmtree(sockets, ignore_errors=True)
 
 
 def test_given_no_machine_when_matching_then_it_exits_5_machine_unresolved(capsys, clone_a):

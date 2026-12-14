@@ -3,7 +3,9 @@
 - Host identity: the config's `host` key (or `AI_GIT_INBOX_HOST`).
 - Session directory: this session's slug from `AI_GIT_INBOX_SESSION`; registered sessions are the
   files `register` writes under `<state_dir>/sessions/`; a session is live while its registered
-  process id runs (a registration with no process id counts as live).
+  process id runs (a registration with no process id counts as live). With
+  `tmux_session_prefixes` set, each tmux session named `<prefix><slug>` is a live, registered
+  session too; no tmux, or no tmux server, adds none.
 - Delivery: the file-marker layer, one JSON notice per (session, message) under
   `<state_dir>/notices/<slug>/`, which the plugin's hook prints.
 - Hold: an allow-list of sender patterns (`*` admits every sender).
@@ -20,6 +22,8 @@ import importlib
 import json
 import os
 import re
+import shutil
+import subprocess
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,6 +37,7 @@ from ai_git_inbox.ports import Notice, Ports
 SESSION_ENV = "AI_GIT_INBOX_SESSION"
 LAYER_HOOK = "hook"
 _SAFE = re.compile(r"[^A-Za-z0-9._:-]")
+TMUX_TIMEOUT_S = 5
 
 
 @dataclass
@@ -58,10 +63,45 @@ def _alive(pid: object) -> bool:
     return True
 
 
+def tmux_slugs(prefixes: Iterable[str], env: Mapping[str, str]) -> list[str]:
+    """Slugs of the tmux sessions named `<prefix><slug>`, longest prefix first; [] without tmux."""
+    ordered = sorted((p for p in prefixes if p), key=len, reverse=True)
+    tmux = shutil.which("tmux") if ordered else None
+    if not tmux:
+        return []
+    run_env = dict(os.environ)
+    for key in ("TMUX", "TMUX_TMPDIR"):
+        if key in env:
+            run_env[key] = env[key]
+        else:
+            run_env.pop(key, None)
+    try:
+        proc = subprocess.run(  # noqa: S603 - fixed argv, no shell
+            [tmux, "list-sessions", "-F", "#{session_name}"],
+            capture_output=True,
+            text=True,
+            timeout=TMUX_TIMEOUT_S,
+            env=run_env,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if proc.returncode != 0:
+        return []
+    slugs: list[str] = []
+    for name in proc.stdout.splitlines():
+        prefix = next((p for p in ordered if name.startswith(p)), None)
+        slug = name[len(prefix) :] if prefix else ""
+        if NAME_RE.match(slug) and slug not in slugs:
+            slugs.append(slug)
+    return slugs
+
+
 @dataclass
 class FileSessionDirectory:
     state_dir: Path
     env: Mapping[str, str]
+    tmux_prefixes: tuple[str, ...] = ()
 
     @property
     def directory(self) -> Path:
@@ -80,11 +120,14 @@ class FileSessionDirectory:
                     records.append(record)
         return records
 
+    def _with_tmux(self, slugs: list[str]) -> list[str]:
+        return slugs + [s for s in tmux_slugs(self.tmux_prefixes, self.env) if s not in slugs]
+
     def registered(self) -> Iterable[str]:
-        return [str(r["slug"]) for r in self._records()]
+        return self._with_tmux([str(r["slug"]) for r in self._records()])
 
     def live(self) -> Iterable[str] | None:
-        return [str(r["slug"]) for r in self._records() if _alive(r.get("pid"))]
+        return self._with_tmux([str(r["slug"]) for r in self._records() if _alive(r.get("pid"))])
 
     def register(self, slug: str, *, client: str = "", pid: int | None = None) -> Path:
         if not NAME_RE.match(slug):
@@ -177,7 +220,7 @@ def default_ports(config: Config, env: Mapping[str, str]) -> Ports:
     state = config.state_path
     ports = Ports(
         host=ConfigHostIdentity(config),
-        sessions=FileSessionDirectory(state, env),
+        sessions=FileSessionDirectory(state, env, config.tmux_session_prefixes),
         layers=(FileMarkerLayer(state),),
         hold=AllowListHold(config.allow_senders),
         evidence=NoTakeEvidence(),

@@ -20,7 +20,7 @@ adapter can replace this way are `actions`, `evidence`, `commands`, `hold`, `ses
 |---|---|---|
 | `ConfigSource` | the resolved config | `ai-git-inbox.toml` at the repo root, then `AI_GIT_INBOX_<KEY>` env overrides |
 | `HostIdentity` | this host's id | the `host` key (`AI_GIT_INBOX_HOST`) |
-| `SessionDirectory` | this session's name, live and registered sessions | `AI_GIT_INBOX_SESSION`; registration files written by `ai-git-inbox register` |
+| `SessionDirectory` | this session's name, live and registered sessions | `AI_GIT_INBOX_SESSION`; registration files written by `ai-git-inbox register`; with `tmux_session_prefixes` set, each tmux session named `<prefix><slug>` (longest prefix wins) |
 | `GitRunner` | bounded git calls | subprocess git with a timeout and no prompts |
 | `DeliveryLayer` (ordered) | puts a notice in front of a session | the file-marker layer (`hook`), read by the plugin's hook |
 | `HoldPolicy` | whether a target must be held | `allow_senders` patterns |
