@@ -835,7 +835,7 @@ def test_given_git_inbox_and_a_wildcard_with_no_reason_when_sending_then_exit_5_
     )
     record = json.loads(out)
     assert (code, record["sent"], record["refused"]) == (5, False, "broadcast-needs-reason")
-    assert record["detail"].startswith("broadcast-needs-reason: address the sessions")
+    assert record["detail"].startswith("address the sessions")
     assert _refs(remote) == ""
 
 
