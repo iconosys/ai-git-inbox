@@ -805,7 +805,7 @@ def test_given_git_inbox_and_an_unreadable_body_file_when_sending_then_exit_5_in
     capsys, clone_a, remote, tmp_path
 ):
     body = tmp_path / "absent.md"
-    detail = f"body-file-unreadable: {body}: {_read_error(body)}"
+    detail = f"{body}: {_read_error(body)}"
     env = _env(tmp_path, HOST_A, "example-alpha", **GIT_INBOX)
     argv = ("send", "--to", BETA, "--re", "hi", "--body-file", str(body))
     code, out, err = run(capsys, clone_a, env, *argv, "--json")
