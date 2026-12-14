@@ -225,9 +225,7 @@ def test_given_an_addressee_check_that_refuses_when_sent_then_exit_5_names_unkno
     code, out, _ = _run(capsys, app, *SEND, "--json")
 
     assert code == 5
-    assert json.loads(out)["detail"] == (
-        f"unknown-session: {BETA}: no such session (pass --allow-unknown-session)"
-    )
+    assert json.loads(out)["detail"] == f"{BETA}: no such session (pass --allow-unknown-session)"
     assert _tip_files(remote) == []
 
 
