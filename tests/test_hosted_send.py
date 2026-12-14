@@ -179,9 +179,7 @@ def test_given_no_recipients_port_when_sent_to_an_unlisted_machine_then_it_refus
     code, out, _ = _run(capsys, app, *argv)
 
     assert code == 5
-    assert json.loads(out)["detail"] == (
-        f"unknown-machine: {HOSTED} (pass --allow-unknown-machine)"
-    )
+    assert json.loads(out)["detail"] == f"{HOSTED} (pass --allow-unknown-machine)"
 
 
 class Roster:
