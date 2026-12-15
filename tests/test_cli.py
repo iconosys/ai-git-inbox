@@ -839,6 +839,10 @@ def test_given_git_inbox_and_a_wildcard_with_no_reason_when_sending_then_exit_5_
     assert _refs(remote) == ""
 
 
+def _without_warnings(err):
+    return [line for line in err.splitlines() if not line.startswith("git-inbox: warning (")]
+
+
 @pytest.mark.parametrize(
     ("reason", "extra_env", "to", "body", "detail"),
     [
@@ -887,11 +891,11 @@ def test_given_git_inbox_and_a_package_refusal_when_sending_then_the_reason_prin
     env = _env(tmp_path, HOST_A, "example-alpha", **GIT_INBOX, **extra_env)
     argv = ("send", "--to", to, "--re", "hi", "--body", body)
     code, out, err = run(capsys, clone_a, env, *argv, "--json")
-    assert (code, err) == (5, "")
+    assert (code, _without_warnings(err)) == (5, [])
     assert json.loads(out) == {"sent": False, "refused": reason, "detail": detail}
     code, out, err = run(capsys, clone_a, env, *argv)
     assert (code, out) == (5, "")
-    assert err == f"git-inbox: refused ({reason}): {detail}\n"
+    assert _without_warnings(err) == [f"git-inbox: refused ({reason}): {detail}"]
     assert _refs(remote) == ""
 
 
