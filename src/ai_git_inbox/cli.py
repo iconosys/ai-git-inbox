@@ -200,8 +200,8 @@ def _step_refused(
 
 
 def _send_refused(args: argparse.Namespace, exc: SendRefused) -> int:
-    """The `git-inbox` dialect's detail is the refusal's own text, `<reason>: <detail>`."""
-    return _refuse(args, exc.reason, str(exc) if _git_inbox(args) else exc.detail or exc.reason)
+    """Both dialects name the reason once; the detail is the refusal's detail, else its reason."""
+    return _refuse(args, exc.reason, exc.detail or exc.reason)
 
 
 def _me_or_refuse(app: App, args: argparse.Namespace) -> Address | int:

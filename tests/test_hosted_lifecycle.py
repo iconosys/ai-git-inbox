@@ -177,7 +177,7 @@ def test_given_an_unresolved_identity_when_a_lifecycle_verb_runs_then_it_exits_5
         {
             "sent": False,
             "refused": "sender-unresolved",
-            "detail": "sender-unresolved: machine unresolved (None)",
+            "detail": "machine unresolved (None)",
         },
     )
 

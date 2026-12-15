@@ -842,7 +842,7 @@ def test_given_git_inbox_and_an_unreadable_body_file_when_sending_then_exit_5_in
     capsys, clone_a, remote, tmp_path
 ):
     body = tmp_path / "absent.md"
-    detail = f"body-file-unreadable: {body}: {_read_error(body)}"
+    detail = f"{body}: {_read_error(body)}"
     env = _env(tmp_path, HOST_A, "example-alpha", **GIT_INBOX)
     argv = ("send", "--to", BETA, "--re", "hi", "--body-file", str(body))
     code, out, err = run(capsys, clone_a, env, *argv, "--json")
@@ -872,7 +872,67 @@ def test_given_git_inbox_and_a_wildcard_with_no_reason_when_sending_then_exit_5_
     )
     record = json.loads(out)
     assert (code, record["sent"], record["refused"]) == (5, False, "broadcast-needs-reason")
-    assert record["detail"].startswith("broadcast-needs-reason: address the sessions")
+    assert record["detail"].startswith("address the sessions")
+    assert _refs(remote) == ""
+
+
+def _without_warnings(err):
+    return [line for line in err.splitlines() if not line.startswith("git-inbox: warning (")]
+
+
+@pytest.mark.parametrize(
+    ("reason", "extra_env", "to", "body", "detail"),
+    [
+        (
+            "oversize",
+            {"AI_GIT_INBOX_MAX_BYTES": "3"},
+            BETA,
+            "hello",
+            "body is 6 bytes, max_bytes is 3",
+        ),
+        (
+            "secret-shape",
+            {},
+            BETA,
+            "ghp_" + "z" * 30,
+            "the message matches the github-token pattern class",
+        ),
+        (
+            "unknown-machine",
+            {},
+            "example-beta@example-host-z",
+            "hello",
+            "example-host-z (pass --allow-unknown-machine)",
+        ),
+        ("unknown-session", {}, BETA, "hello", f"{BETA} (pass --allow-unknown-session)"),
+        (
+            "broadcast-needs-reason",
+            {
+                "AI_GIT_INBOX_BROADCAST_REASONS": "gate,incident",
+                "AI_GIT_INBOX_BROADCAST_MAX_PER_WINDOW": "1",
+            },
+            f"*@{HOST_B}",
+            "hello",
+            "address the sessions that must act (slug@machine); a wildcard send needs "
+            "--broadcast-reason gate|incident",
+        ),
+    ],
+)
+def test_given_git_inbox_and_a_package_refusal_when_sending_then_the_reason_prints_once(
+    capsys, clone_a, remote, tmp_path, reason, extra_env, to, body, detail
+):
+    (clone_a / "ai-git-inbox.toml").write_text(
+        ADAPTERS + 'addressees = "example_adapters:addressees"\n'
+    )
+    example_adapters.BEHAVIOUR["unknown"] = "example-beta" if reason == "unknown-session" else ""
+    env = _env(tmp_path, HOST_A, "example-alpha", **GIT_INBOX, **extra_env)
+    argv = ("send", "--to", to, "--re", "hi", "--body", body)
+    code, out, err = run(capsys, clone_a, env, *argv, "--json")
+    assert (code, _without_warnings(err)) == (5, [])
+    assert json.loads(out) == {"sent": False, "refused": reason, "detail": detail}
+    code, out, err = run(capsys, clone_a, env, *argv)
+    assert (code, out) == (5, "")
+    assert _without_warnings(err) == [f"git-inbox: refused ({reason}): {detail}"]
     assert _refs(remote) == ""
 
 
@@ -889,7 +949,7 @@ def test_given_the_git_inbox_dialect_when_an_action_does_not_parse_then_it_refus
         {
             "sent": False,
             "refused": "bad-action",
-            "detail": "bad-action: malformed:actions: 'no-repo' is not <task-id>@<repo>",
+            "detail": "malformed:actions: 'no-repo' is not <task-id>@<repo>",
         },
     )
 

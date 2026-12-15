@@ -71,15 +71,14 @@ BROADCAST = {
         (
             (),
             "broadcast-needs-reason",
-            "broadcast-needs-reason: address the sessions that must act (slug@machine); a "
+            "address the sessions that must act (slug@machine); a "
             "wildcard send is for a fleet-wide gate or incident only: pass --broadcast-reason "
             "gate|incident (messaging.md § Wildcards)",
         ),
         (
             ("--broadcast-reason", "whim"),
             "broadcast-reason-unknown",
-            "broadcast-reason-unknown: 'whim' is not one of gate, incident "
-            "([inbox].broadcast_reasons)",
+            "'whim' is not one of gate, incident ([inbox].broadcast_reasons)",
         ),
     ],
 )
@@ -180,9 +179,7 @@ def test_given_no_recipients_port_when_sent_to_an_unlisted_machine_then_it_refus
     code, out, _ = _run(capsys, app, *argv)
 
     assert code == 5
-    assert json.loads(out)["detail"] == (
-        f"unknown-machine: {HOSTED} (pass --allow-unknown-machine)"
-    )
+    assert json.loads(out)["detail"] == f"{HOSTED} (pass --allow-unknown-machine)"
 
 
 class Roster:
@@ -228,9 +225,7 @@ def test_given_an_addressee_check_that_refuses_when_sent_then_exit_5_names_unkno
     code, out, _ = _run(capsys, app, *SEND, "--json")
 
     assert code == 5
-    assert json.loads(out)["detail"] == (
-        f"unknown-session: {BETA}: no such session (pass --allow-unknown-session)"
-    )
+    assert json.loads(out)["detail"] == f"{BETA}: no such session (pass --allow-unknown-session)"
     assert _tip_files(remote) == []
 
 
