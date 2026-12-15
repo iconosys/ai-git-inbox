@@ -31,6 +31,8 @@ EVENT_CONFIRMED = "confirmed"
 EVENT_CONFIRM_REFUSED = "confirm-refused"
 #: The recipient proved every action is closed or owned by another session.
 EVENT_SETTLED = "settled"
+#: The message sender proved the subject its actions concern is retired.
+EVENT_SENDER_SETTLED = "sender-settled"
 EVENT_DEAD_LETTER = "dead-letter"
 EVENT_ESCALATED = "escalated"
 EVENT_BLOCKED = "blocked"
@@ -43,6 +45,7 @@ EVENTS = (
     EVENT_CONFIRMED,
     EVENT_CONFIRM_REFUSED,
     EVENT_SETTLED,
+    EVENT_SENDER_SETTLED,
     EVENT_DEAD_LETTER,
     EVENT_ESCALATED,
     EVENT_BLOCKED,
@@ -122,6 +125,9 @@ GIT_INBOX_TABLE: dict[str, Transition] = {
     # `settle` writes `settled` only after it verified the read and each action's store state.
     EVENT_SETTLED: Transition(
         SETTLED, frozenset({NONE, DELIVERED_PENDING, READ}), WRITER_RECIPIENT
+    ),
+    EVENT_SENDER_SETTLED: Transition(
+        SETTLED, frozenset({NONE, DELIVERED_PENDING, READ}), WRITER_SENDER
     ),
     EVENT_CONFIRM_REFUSED: Transition(TAKEN, frozenset({TAKEN}), WRITER_SENDER),
     EVENT_CONFIRMED: Transition(CONFIRMED, frozenset({TAKEN}), WRITER_SENDER),
@@ -307,8 +313,19 @@ def state_label(state: str) -> str:
     return NO_RECEIPT if state == NONE else state
 
 
+def _sender_settle_evidence(record: RecipientRecord) -> bool:
+    evidence = record.extra.get("evidence")
+    if not isinstance(evidence, Mapping):
+        return False
+    named = all(isinstance(evidence.get(k), str) and evidence[k] for k in ("sender", "subject"))
+    retired_at = evidence.get("subject_retired_at")
+    return named and isinstance(retired_at, str) and bool(_AT_RE.match(retired_at))
+
+
 def _transition(record: RecipientRecord, table: Mapping[str, Transition]) -> Transition | None:
     row = table.get(record.event)
+    if record.event == EVENT_SENDER_SETTLED and not _sender_settle_evidence(record):
+        return None
     if row is None or row.evidence_field is None:
         return row
     evidence = record.extra.get("evidence")
