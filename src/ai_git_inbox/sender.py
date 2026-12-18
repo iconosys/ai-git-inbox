@@ -306,11 +306,14 @@ class InboxSender:
         now: dt.datetime,
         rename: Callable[[str], str] | None,
         message_id: str | None = None,
+        lock_timeout_s: float = DEFAULT_SEND_LOCK_TIMEOUT_S,
     ) -> tuple[str, str, tuple[str, ...], list[str], GitResult | None]:
         """One build and push. The push is None when the rebuilt tree equals the tip's."""
-        parent = self.fetch_tip()
+        # Fetch writes the shared read ref, so serialize it separately from the tree build.
+        with self._send_lock(lock_timeout_s):
+            parent = self.fetch_tip()
         if message_id and parent and (held := self._id_paths(parent, message_id, files)):
-            return parent, parent, (), held, None
+            return self._confirm_unchanged(parent, held, lock_timeout_s)
         blobs, trees = self.tip_tree(parent)
         before = dict(blobs)
         blobs = self._relaid(blobs)
@@ -341,7 +344,7 @@ class InboxSender:
             blobs[target] = oid
             written.append(target)
         if parent and blobs == before:
-            return parent, parent, (), written, None
+            return self._confirm_unchanged(parent, written, lock_timeout_s)
         tree = self._write_tree(blobs, _unchanged_trees(before, blobs, trees))
         args = ["commit-tree", tree]
         if parent:
@@ -353,9 +356,27 @@ class InboxSender:
         observed = (
             self.push_observer(self, files, commit, parent) if self.push_observer else nullcontext()
         )
-        with observed:
-            pushed = self._git(["push", "--quiet", self.remote, f"{commit}:{self.ref}"])
+        with self._send_lock(lock_timeout_s):
+            with observed:
+                pushed = self._git(["push", "--quiet", self.remote, f"{commit}:{self.ref}"])
+            if pushed.rc == 0:
+                # A concurrent fetch may have advanced the read ref; never move it backwards.
+                self._git(["update-ref", self.read_ref, commit, parent])
         return commit, parent, dropped, written, pushed
+
+    def _confirm_unchanged(
+        self, parent: str, written: list[str], lock_timeout_s: float
+    ) -> tuple[str, str, tuple[str, ...], list[str], GitResult | None]:
+        with self._send_lock(lock_timeout_s):
+            remote = self._git(["ls-remote", self.remote, self.ref])
+            if remote.rc != 0:
+                raise GitFailure(f"remote-unreachable ({refusal_reason(remote)})")
+            if remote.out.split()[:1] != [parent]:
+                rejected = GitResult(
+                    rc=1, err=f" ! [rejected]        {parent} -> {self.ref} (non-fast-forward)\n"
+                )
+                return parent, parent, (), written, rejected
+        return parent, parent, (), written, None
 
     def _id_paths(self, tip: str, message_id: str, files: Mapping[str, str]) -> list[str]:
         """The paths on `tip`, in the directories of `files`, whose envelope id is `message_id`."""
@@ -461,7 +482,7 @@ class InboxSender:
         outcome: Callable[..., SendOutcome],
         message_id: str | None = None,
     ) -> SendOutcome:
-        """Hold the send lock across fetch, build, push and read-ref update.
+        """Build outside the send lock; serialize the push and read-ref update.
 
         `refuse` reads the files before any git call. A failure, a lock timeout included, reads
         the remote before it reports unsent: another sender may have landed the same files.
@@ -476,16 +497,16 @@ class InboxSender:
             else SendBudget(self.push_attempts, self.lock_timeout_s)
         )
         try:
-            with self._send_lock(budget.lock_timeout_s):
-                return self._push_loop(
-                    files,
-                    subject=subject,
-                    now=now,
-                    rename=rename,
-                    outcome=outcome,
-                    attempts=budget.push_attempts,
-                    message_id=message_id,
-                )
+            return self._push_loop(
+                files,
+                subject=subject,
+                now=now,
+                rename=rename,
+                outcome=outcome,
+                attempts=budget.push_attempts,
+                lock_timeout_s=budget.lock_timeout_s,
+                message_id=message_id,
+            )
         except GitFailure as exc:
             if landed := self._landed_outcome(files, rename, message_id, outcome, exc.reason):
                 return landed
@@ -515,6 +536,7 @@ class InboxSender:
         rename: Callable[[str], str] | None,
         outcome: Callable[..., SendOutcome],
         attempts: int,
+        lock_timeout_s: float,
         message_id: str | None = None,
     ) -> SendOutcome:
         def already_landed(reason: str) -> SendOutcome | None:
@@ -532,7 +554,12 @@ class InboxSender:
         for attempt in range(1, attempts + 1):
             try:
                 commit, parent, dropped, written, pushed = self._attempt(
-                    files, subject=subject, now=now, rename=rename, message_id=message_id
+                    files,
+                    subject=subject,
+                    now=now,
+                    rename=rename,
+                    message_id=message_id,
+                    lock_timeout_s=lock_timeout_s,
                 )
             except _ReadRefContended as exc:
                 if attempt == attempts:
@@ -540,7 +567,6 @@ class InboxSender:
                 reason = exc.reason
             else:
                 if pushed is None or pushed.rc == 0:
-                    self._git(["update-ref", self.read_ref, commit])
                     # Nothing to push after a rejection: a rival may have landed these files.
                     if (
                         pushed is None
