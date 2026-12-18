@@ -79,6 +79,26 @@ def test_given_the_same_id_sent_twice_when_the_second_lands_then_no_second_copy_
     assert len(git(remote, "ls-tree", "-r", "--name-only", REF).splitlines()) == 1
 
 
+def test_given_the_remote_moves_during_a_noop_when_sent_then_it_refetches(clone_a, clone_b, remote):
+    message = _message(message_id="fixed-1")
+    assert _sender(clone_a).send(message).sent
+    calls = 0
+    rival = _message(body="rival", now=NOW + dt.timedelta(minutes=1))
+
+    def racing(args, repo, stdin=None, *, timeout_s=None):
+        nonlocal calls
+        if args[0] == "ls-remote":
+            calls += 1
+            if calls == 2:
+                assert _sender(clone_b).send(rival).sent
+        return run_git(args, repo, stdin, timeout_s=timeout_s)
+
+    result = _sender(clone_a, runner=racing).send(message)
+    assert result.sent and calls >= 3
+    files = git(remote, "ls-tree", "-r", "--name-only", REF).splitlines()
+    assert {message.path, rival.path} <= set(files)
+
+
 def test_given_a_rival_push_races_the_first_attempt_when_sent_then_it_refetches_and_lands_both(
     clone_a, clone_b, remote
 ):
@@ -95,6 +115,24 @@ def test_given_a_rival_push_races_the_first_attempt_when_sent_then_it_refetches_
     assert outcome.sent
     files = git(remote, "ls-tree", "-r", "--name-only", REF).splitlines()
     assert {rival.path, outcome.path} <= set(files)
+
+
+def test_given_the_read_ref_moves_during_push_when_sent_then_it_is_not_overwritten(clone_a):
+    assert _sender(clone_a).send(_message()).sent
+    other = git(clone_a, "rev-parse", "HEAD")
+    read_ref = "refs/ai-git-inbox/example-host-a"
+
+    def racing(args, repo, stdin=None, *, timeout_s=None):
+        result = run_git(args, repo, stdin, timeout_s=timeout_s)
+        if args[0] == "push" and result.rc == 0:
+            git(clone_a, "update-ref", read_ref, other)
+        return result
+
+    result = _sender(clone_a, runner=racing).send(
+        _message(body="next", now=NOW + dt.timedelta(minutes=1))
+    )
+    assert result.sent
+    assert git(clone_a, "rev-parse", read_ref) == other
 
 
 REJECTED = GitResult(
@@ -180,6 +218,39 @@ def _hold_lock(repo: Path, name: str):
     fd = os.open(repo / ".git" / f"{name}-{key}.lock", os.O_RDWR | os.O_CREAT, 0o600)
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     return fd
+
+
+@_POSIX_LOCK
+def test_given_a_populated_inbox_when_sent_then_tree_scan_does_not_hold_the_send_lock(
+    clone_a, remote
+):
+    assert _sender(clone_a).send(_message()).sent
+    scanned = []
+
+    def checking(args, repo, stdin=None, *, timeout_s=None):
+        if args[0] == "ls-tree" and "-r" in args:
+            fd = _hold_lock(clone_a, "example-send")
+            os.close(fd)
+            scanned.append(True)
+        if args[0] == "push":
+            import fcntl
+
+            key = hashlib.sha256(f"origin\0{REF}".encode()).hexdigest()
+            fd = os.open(clone_a / ".git" / f"example-send-{key}.lock", os.O_RDWR)
+            try:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(fd)
+        return run_git(args, repo, stdin, timeout_s=timeout_s)
+
+    result = _sender(clone_a, runner=checking, lock_name="example-send").send(
+        _message(body="new", now=NOW + dt.timedelta(minutes=1))
+    )
+    assert scanned and result.sent
+    assert git(remote, "show", f"{REF}:{result.path}") == _message(
+        body="new", now=NOW + dt.timedelta(minutes=1)
+    ).text.rstrip("\n")
 
 
 @_POSIX_LOCK
