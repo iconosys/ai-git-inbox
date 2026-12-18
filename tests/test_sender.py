@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import os
+import threading
 from pathlib import Path
 
 import pytest
@@ -97,6 +98,51 @@ def test_given_the_remote_moves_during_a_noop_when_sent_then_it_refetches(clone_
     assert result.sent and calls >= 3
     files = git(remote, "ls-tree", "-r", "--name-only", REF).splitlines()
     assert {message.path, rival.path} <= set(files)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the send lock is a POSIX flock")
+def test_given_a_slow_push_when_another_sender_runs_then_both_messages_land(clone_a, remote):
+    """A slow push must not lock out a second writer using the same checkout."""
+    entered, release = threading.Event(), threading.Event()
+    first = _message(body="first", now=NOW)
+    second = _message(body="second", now=NOW + dt.timedelta(minutes=1))
+    results = []
+
+    def slow(args, repo, stdin=None, *, timeout_s=None):
+        if args[0] == "push" and not entered.is_set():
+            entered.set()
+            if not release.wait(10):
+                raise TimeoutError("test did not release the first push")
+        return run_git(args, repo, stdin, timeout_s=timeout_s)
+
+    thread = threading.Thread(
+        target=lambda: results.append(_sender(clone_a, runner=slow).send(first))
+    )
+    thread.start()
+    try:
+        assert entered.wait(10)
+        other = _sender(clone_a, lock_timeout_s=0.1).send(second)
+        assert other.sent
+    finally:
+        release.set()
+        thread.join(timeout=10)
+    assert not thread.is_alive()
+    assert results and results[0].sent
+    files = git(remote, "ls-tree", "-r", "--name-only", REF).splitlines()
+    assert {first.path, second.path} <= set(files)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the fixture uses a POSIX Git hook")
+def test_given_a_refusing_git_pre_push_hook_when_sent_then_the_remote_is_unchanged(clone_a, remote):
+    hook = clone_a / ".git" / "hooks" / "pre-push"
+    hook.write_text("#!/bin/sh\nprintf 'policy refusal\\n' >&2\nexit 1\n", encoding="utf-8")
+    hook.chmod(0o755)
+
+    outcome = _sender(clone_a).send(_message())
+
+    assert not outcome.sent
+    assert "policy refusal" in outcome.reason
+    assert not git(remote, "for-each-ref", "--format=%(refname)", REF)
 
 
 def test_given_a_rival_push_races_the_first_attempt_when_sent_then_it_refetches_and_lands_both(
@@ -233,15 +279,8 @@ def test_given_a_populated_inbox_when_sent_then_tree_scan_does_not_hold_the_send
             os.close(fd)
             scanned.append(True)
         if args[0] == "push":
-            import fcntl
-
-            key = hashlib.sha256(f"origin\0{REF}".encode()).hexdigest()
-            fd = os.open(clone_a / ".git" / f"example-send-{key}.lock", os.O_RDWR)
-            try:
-                with pytest.raises(BlockingIOError):
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            finally:
-                os.close(fd)
+            fd = _hold_lock(clone_a, "example-send")
+            os.close(fd)
         return run_git(args, repo, stdin, timeout_s=timeout_s)
 
     result = _sender(clone_a, runner=checking, lock_name="example-send").send(
