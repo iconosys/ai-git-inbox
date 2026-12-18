@@ -40,6 +40,48 @@ def _snapshot(repo: Path) -> tuple[str, bytes, str]:
     )
 
 
+def test_given_a_stalled_fetch_when_another_sender_sends_then_both_messages_land(clone_a, remote):
+    assert _sender(clone_a).send(_message(message_id="seed")).sent
+    entered, release = threading.Event(), threading.Event()
+    results = []
+
+    def slow_fetch(args, repo, stdin=None, *, timeout_s=None):
+        if args[0] == "fetch" and not entered.is_set():
+            entered.set()
+            if not release.wait(10):
+                raise RuntimeError("test fetch was not released")
+        return run_git(args, repo, stdin, timeout_s=timeout_s)
+
+    first = _message(body="first", message_id="first", now=NOW + dt.timedelta(minutes=1))
+    second = _message(body="second", message_id="second", now=NOW + dt.timedelta(minutes=2))
+    worker = threading.Thread(
+        target=lambda: results.append(_sender(clone_a, runner=slow_fetch).send(first))
+    )
+    worker.start()
+    try:
+        assert entered.wait(5)
+        outcome = _sender(clone_a, lock_timeout_s=0.3).send(second)
+        assert outcome.sent, outcome.reason
+        advanced = git(clone_a, "rev-parse", _sender(clone_a).read_ref)
+    finally:
+        release.set()
+        worker.join(15)
+    assert not worker.is_alive()
+    assert len(results) == 1 and results[0].sent
+    current = git(clone_a, "rev-parse", _sender(clone_a).read_ref)
+    git(clone_a, "merge-base", "--is-ancestor", advanced, current)
+    paths = git(remote, "ls-tree", "-r", "--name-only", REF).splitlines()
+    assert first.path in paths and second.path in paths
+
+
+def test_given_an_existing_fetch_head_when_a_message_is_sent_then_it_is_unchanged(clone_a):
+    assert _sender(clone_a).send(_message(message_id="seed")).sent
+    fetch_head = clone_a / ".git" / "FETCH_HEAD"
+    fetch_head.write_text("another fetch owns this file\n", encoding="utf-8")
+    assert _sender(clone_a).send(_message(message_id="second")).sent
+    assert fetch_head.read_text(encoding="utf-8") == "another fetch owns this file\n"
+
+
 def test_given_a_message_when_sent_then_it_lands_on_the_host_ref_and_the_checkout_is_untouched(
     clone_a, remote
 ):

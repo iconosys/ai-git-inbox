@@ -208,15 +208,23 @@ class InboxSender:
             raise GitFailure(f"{what}-failed ({refusal_reason(result)})")
         return result.out
 
-    def fetch_tip(self) -> str:
-        """The remote's current tip of this ref ("" when absent), fetched into the read ref."""
+    def fetch_tip(
+        self, lock_timeout_s: float = DEFAULT_SEND_LOCK_TIMEOUT_S, *, update_read_ref: bool = True
+    ) -> str:
+        """Fetch the remote tip without holding the shared lock over network calls."""
         listed = self._git(["ls-remote", self.remote, self.ref])
         if listed.rc != 0:
             raise GitFailure(f"remote-unreachable ({refusal_reason(listed)})")
         if not listed.out:
+            if update_read_ref:
+                # Honor the sender lock even before the remote ref has been created.
+                with self._send_lock(lock_timeout_s):
+                    pass
             return ""
         tip = listed.out.split()[0]
-        fetched = self._git(["fetch", "--quiet", self.remote, f"+{self.ref}:{self.read_ref}"])
+        fetched = self._git(
+            ["fetch", "--quiet", "--no-write-fetch-head", "--refmap=", self.remote, self.ref]
+        )
         if fetched.rc != 0:
             reason = f"fetch-failed ({refusal_reason(fetched)})"
             contended = (
@@ -228,12 +236,24 @@ class InboxSender:
             ):
                 raise _ReadRefContended(reason)
             raise GitFailure(reason)
+        if self._git(["cat-file", "-e", f"{tip}^{{commit}}"]).rc != 0:
+            raise _ReadRefContended("remote ref changed before its advertised tip was fetched")
+        if update_read_ref:
+            with self._send_lock(lock_timeout_s):
+                current = self._git(["rev-parse", "--verify", "--quiet", self.read_ref])
+                if current.rc not in (0, 1):
+                    raise GitFailure(f"read-ref-failed ({refusal_reason(current)})")
+                old = current.out.strip() if current.rc == 0 else ""
+                if not old or (
+                    old != tip and self._git(["merge-base", "--is-ancestor", old, tip]).rc == 0
+                ):
+                    self._git(["update-ref", self.read_ref, tip, old])
         return tip
 
     def landed_envelope(self, path: str) -> Envelope | None:
         """The message at `path` on the remote's current tip; None when absent or unreadable."""
         try:
-            tip = self.fetch_tip()
+            tip = self.fetch_tip(update_read_ref=False)
         except GitFailure:
             return None
         if not tip:
@@ -309,9 +329,7 @@ class InboxSender:
         lock_timeout_s: float = DEFAULT_SEND_LOCK_TIMEOUT_S,
     ) -> tuple[str, str, tuple[str, ...], list[str], GitResult | None]:
         """One build and push. The push is None when the rebuilt tree equals the tip's."""
-        # Fetch writes the shared read ref, so serialize it separately from the tree build.
-        with self._send_lock(lock_timeout_s):
-            parent = self.fetch_tip()
+        parent = self.fetch_tip(lock_timeout_s)
         if message_id and parent and (held := self._id_paths(parent, message_id, files)):
             return self._confirm_unchanged(parent, held, lock_timeout_s)
         blobs, trees = self.tip_tree(parent)
@@ -368,15 +386,17 @@ class InboxSender:
     def _confirm_unchanged(
         self, parent: str, written: list[str], lock_timeout_s: float
     ) -> tuple[str, str, tuple[str, ...], list[str], GitResult | None]:
+        # Preserve the lock's exclusion contract without holding it during network I/O.
         with self._send_lock(lock_timeout_s):
-            remote = self._git(["ls-remote", self.remote, self.ref])
-            if remote.rc != 0:
-                raise GitFailure(f"remote-unreachable ({refusal_reason(remote)})")
-            if remote.out.split()[:1] != [parent]:
-                rejected = GitResult(
-                    rc=1, err=f" ! [rejected]        {parent} -> {self.ref} (non-fast-forward)\n"
-                )
-                return parent, parent, (), written, rejected
+            pass
+        remote = self._git(["ls-remote", self.remote, self.ref])
+        if remote.rc != 0:
+            raise GitFailure(f"remote-unreachable ({refusal_reason(remote)})")
+        if remote.out.split()[:1] != [parent]:
+            rejected = GitResult(
+                rc=1, err=f" ! [rejected]        {parent} -> {self.ref} (non-fast-forward)\n"
+            )
+            return parent, parent, (), written, rejected
         return parent, parent, (), written, None
 
     def _id_paths(self, tip: str, message_id: str, files: Mapping[str, str]) -> list[str]:
@@ -408,7 +428,7 @@ class InboxSender:
         if not files:
             return "", ()
         try:
-            tip = self.fetch_tip()
+            tip = self.fetch_tip(update_read_ref=False)
             if not tip:
                 return "", ()
             paths = (self._id_paths(tip, message_id, files) if message_id else []) or (
