@@ -356,12 +356,13 @@ class InboxSender:
         observed = (
             self.push_observer(self, files, commit, parent) if self.push_observer else nullcontext()
         )
-        with self._send_lock(lock_timeout_s):
-            with observed:
-                pushed = self._git(["push", "--quiet", self.remote, f"{commit}:{self.ref}"])
-            if pushed.rc == 0:
-                # A concurrent fetch may have advanced the read ref; never move it backwards.
-                self._git(["update-ref", self.read_ref, commit, parent])
+        # The remote checks fast-forward atomically. A long push or its pre-push hooks must
+        # not prevent another sender from fetching and trying its own candidate.
+        with observed:
+            pushed = self._git(["push", "--quiet", self.remote, f"{commit}:{self.ref}"])
+        if pushed.rc == 0:
+            # Git's compare-and-swap refuses to overwrite a concurrently advanced read ref.
+            self._git(["update-ref", self.read_ref, commit, parent])
         return commit, parent, dropped, written, pushed
 
     def _confirm_unchanged(
@@ -482,7 +483,7 @@ class InboxSender:
         outcome: Callable[..., SendOutcome],
         message_id: str | None = None,
     ) -> SendOutcome:
-        """Build outside the send lock; serialize the push and read-ref update.
+        """Build and push outside the send lock; serialize shared-ref fetches.
 
         `refuse` reads the files before any git call. A failure, a lock timeout included, reads
         the remote before it reports unsent: another sender may have landed the same files.
